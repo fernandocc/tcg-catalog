@@ -21,6 +21,12 @@
      <button class="ab-fin" id="abFin" title="Stop the scanner, back up, merge this batch into the collection and clear it">Finish batch</button>
      <a class="ab-help${here === "help.html" ? " cur" : ""}" href="help.html" title="How to use the app">Help</a>`;
   document.body.prepend(bar);
+  // Card-data reminder: shown on every page while released sets are missing from the card data (or the data
+  // is old and couldn't be checked). Dismissing it hides it for this browser session only.
+  const notice = document.createElement("div");
+  notice.id = "abNotice";
+  notice.innerHTML = '<span class="ab-ntext"></span><button class="ab-nbtn" id="abNUpdate">Update card data</button><button class="ab-nx" id="abNX" title="Hide until next visit">×</button>';
+  document.body.insertBefore(notice, bar.nextSibling);
   const toast = document.createElement("div");
   toast.id = "apptoast";
   document.body.appendChild(toast);
@@ -39,8 +45,36 @@
   }
   window.AppCtl = { api, say, status: () => st, refresh };
 
+  const GAME_LABEL = { pokemon: "Pokémon", onepiece: "One Piece" };
+  function paintNotice() {
+    const c = st.catalog || {}, setup = st.setup || {};
+    let msg = "", shown = false;
+    try { shown = sessionStorage.getItem("catalogNoticeHidden") === (c.reason || "") + (c.new_sets || []).length; } catch (e) {}
+    if (setup.running && setup.kind === "update") {
+      msg = "Updating card data… " + (setup.phase || "");
+    } else if (c.reason === "new_sets") {
+      const names = c.new_sets.map(x => x.name + " (" + (GAME_LABEL[x.game] || x.game) + ")");
+      msg = "New card set" + (names.length === 1 ? "" : "s") + " out: " + names.slice(0, 3).join(", ") + (names.length > 3 ? " and " + (names.length - 3) + " more" : "") +
+        ". Update the card data so the scanner can recognise " + (names.length === 1 ? "its" : "their") + " cards; until then it may add the wrong card.";
+    } else if (c.reason === "stale") {
+      const newest = c.newest && c.newest.pokemon ? " Newest Pokémon set: " + c.newest.pokemon.name + "." : "";
+      msg = "Card data is " + (c.age_days || "?") + " days old and couldn’t be checked for new sets." + newest;
+    }
+    notice.classList.toggle("show", !!msg && !shown);
+    notice.querySelector(".ab-ntext").textContent = msg;
+    $("abNUpdate").style.display = setup.running ? "none" : "";
+    document.body.classList.toggle("has-notice", notice.classList.contains("show"));
+  }
+  $("abNUpdate").onclick = () => act($("abNUpdate"), "/api/setup", { kind: "update" }, "Updating card data — the scanner restarts when it finishes.");
+  $("abNX").onclick = () => {
+    const c = (st && st.catalog) || {};
+    try { sessionStorage.setItem("catalogNoticeHidden", (c.reason || "") + (c.new_sets || []).length); } catch (e) {}
+    paintNotice();
+  };
+
   function paint() {
     if (!st) return;
+    paintNotice();
     $("abCamDot").className = "dot " + (st.camera ? "on" : "off");
     $("abCam").textContent = st.camera ? "Stop" : "Start";
     $("abCam").className = "ab-btn " + (st.camera ? "stop" : "go");

@@ -285,7 +285,7 @@ def control_status():
     return {"camera": cam, "scanner": bool(pids_of("scanner")),
             "phone_streaming": age is not None and age < 4, "phone_age": age,
             "phone_url": f"https://{lan_ip()}:8443", "live_scans": live,
-            "batches": merged[0], "copies": merged[1], "setup": setup_counts(), "prices": dict(PRICES), "data_dir": str(PROJECT)}
+            "batches": merged[0], "copies": merged[1], "setup": setup_counts(), "prices": dict(PRICES), "catalog": catalog_status(), "data_dir": str(PROJECT)}
 
 
 def control_action(path, req):
@@ -327,6 +327,13 @@ def control_action(path, req):
         return start_setup(req.get("kind", "seed"))
     elif path == "/api/prices":
         return start_prices()
+    elif path == "/api/refocus":
+        if not pids_of("camera"):
+            return {"ok": False, "error": "the camera server isn't running"}
+        urllib.request.urlopen(urllib.request.Request(f"{CAM_URL}/refocus", method="POST"), timeout=2).read()
+        return {"ok": True, "message": "Refocusing — put a card in the Slinger first if it's empty."}
+    elif path == "/api/catalog-check":
+        return start_catalog_check()
     elif path == "/api/scan-prefs":
         return set_scan_prefs(req)
     elif path == "/api/backup":
@@ -454,6 +461,9 @@ def _setup_job(kind, seeds=None):
             n = build_hash_index.build(db, on_progress=lambda i, total, msg: SETUP.update(done=i, total=total, message=msg))
             SETUP.update(message=f"Catalog updated; {n} new card(s) fingerprinted.")
         db.close()
+        if kind == "update":
+            (PROJECT / CATALOG_UPDATED).write_text(time.strftime("%Y-%m-%d"))
+            CATALOG["new_sets"] = []
         SETUP.update(ok=True, phase="Done")
         if pids_of("scanner"):   # the scanner loads fingerprints at start-up: restart it to pick up new ones
             _stop("scanner")
@@ -462,6 +472,8 @@ def _setup_job(kind, seeds=None):
         SETUP.update(ok=False, error=repr(e), phase="Failed")
     finally:
         SETUP.update(running=False)
+        if kind == "update":
+            start_catalog_check()    # confirm nothing is still missing
 
 
 def start_setup(kind, seeds=None):
@@ -506,6 +518,115 @@ def _prices_job():
         PRICES.update(error=f"{e.__class__.__name__}: {e}")
     finally:
         PRICES.update(running=False, updated=_prices_date())
+
+
+# ---------------------------------------------------------------------------
+# Card-data reminder: new sets come out all the time and a card from a set that isn't in the card
+# data can't be recognised (the scanner then picks the nearest WRONG card). A background check -- once
+# a day on start, and after every update -- compares our sets with the free Pokemon data mirror and
+# TCGplayer's One Piece list; /api/status -> "catalog" tells every page which released sets are
+# missing so the app can show a banner (app.js) and the Home page row.
+# ---------------------------------------------------------------------------
+CATALOG_CHECKED = ".catalog_checked"     # date of the last successful check
+CATALOG_UPDATED = ".catalog_updated"     # date of the last successful "Check for new sets" update
+CATALOG = {"running": False, "checked": None, "new_sets": [], "error": None}
+STALE_DAYS = 21                          # remind anyway when the data is this old and no check could run
+
+
+def _stamp(name):
+    try:
+        return (PROJECT / name).read_text().strip() or None
+    except OSError:
+        return None
+
+
+def _days_since(date_text):
+    from datetime import datetime
+    try:
+        return (datetime.now() - datetime.strptime(date_text.replace("/", "-")[:10], "%Y-%m-%d")).days
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _find_new_sets():
+    """[{game, name, release}] for sets that are out but missing from the card data. Raises nothing:
+    a source that can't be reached is skipped and reported in the returned error text."""
+    import re
+    import catalog_sync, prices
+    db = sqlite3.connect(DB)
+    have_sets = {i for (i,) in db.execute("SELECT id FROM sets")}
+    have_numbers = {n for (n,) in db.execute("SELECT DISTINCT number FROM cards WHERE game_id = 'onepiece'")}
+    db.close()
+    new, errors, newest = [], [], {}
+    today = time.strftime("%Y/%m/%d")
+    try:
+        sets = catalog_sync._get_json("https://raw.githubusercontent.com/PokemonTCG/pokemon-tcg-data/master/sets/en.json")
+        new += [{"game": "pokemon", "name": x["name"], "release": x["releaseDate"]}
+                for x in sorted(sets, key=lambda x: x["releaseDate"])
+                if f"pokemon:{x['id']}" not in have_sets and x["releaseDate"] <= today]
+    except Exception as e:
+        errors.append(f"Pokémon: {e.__class__.__name__}")
+    try:
+        # One Piece: recent TCGplayer groups that already list card numbers we don't have
+        for g in prices._get(f"{prices.TCGCSV}/68/groups"):
+            age = _days_since(g["publishedOn"])
+            if age is None or age < 0 or age > 150:
+                continue
+            nums = {next((e["value"] for e in pr.get("extendedData", []) if e["name"] == "Number"), "")
+                    for pr in prices._get(f"{prices.TCGCSV}/68/{g['groupId']}/products")}
+            released = g["publishedOn"][:10].replace("-", "/")
+            if any(re.fullmatch(r"[A-Z]+\d*-\d+", n) and n not in have_numbers for n in nums):
+                new.append({"game": "onepiece", "name": g["name"], "release": released})
+            elif not re.search(r"release event|promotion", g["name"], re.I) and released > newest.get("onepiece", {}).get("release", ""):
+                newest["onepiece"] = {"name": g["name"], "release": released}   # newest released set our card data fully covers
+    except Exception as e:
+        errors.append(f"One Piece: {e.__class__.__name__}")
+    return new, errors, newest
+
+
+def _catalog_job():
+    CATALOG.update(running=True)
+    try:
+        new, errors, newest = _find_new_sets()
+        CATALOG.update(new_sets=new, error="; ".join(errors) or None)
+        if newest.get("onepiece"):
+            CATALOG["newest_onepiece"] = newest["onepiece"]
+        if not errors:
+            (PROJECT / CATALOG_CHECKED).write_text(time.strftime("%Y-%m-%d"))
+            CATALOG["checked"] = time.strftime("%Y-%m-%d")
+    except Exception as e:
+        CATALOG.update(error=f"{e.__class__.__name__}: {e}")
+    finally:
+        CATALOG.update(running=False)
+
+
+def start_catalog_check():
+    if CATALOG["running"]:
+        return {"ok": False, "error": "already checking"}
+    threading.Thread(target=_catalog_job, daemon=True).start()
+    return {"ok": True}
+
+
+def catalog_status():
+    """What the pages show: newest set per game in the card data, when it was last updated/checked,
+    sets that are out but missing, and whether to nag (missing sets, or old data we couldn't check)."""
+    db = sqlite3.connect(DB)
+    newest = {}
+    row = db.execute("SELECT name, release_date FROM sets WHERE game_id = 'pokemon' ORDER BY release_date DESC LIMIT 1").fetchone()
+    if row:
+        newest["pokemon"] = {"name": row[0], "release": row[1]}
+    db.close()
+    if CATALOG.get("newest_onepiece"):   # One Piece sets carry no dates in our data: known only after a check
+        newest["onepiece"] = CATALOG["newest_onepiece"]
+    updated = _stamp(CATALOG_UPDATED)
+    age_basis = updated or (newest.get("pokemon") or {}).get("release")
+    age = _days_since(age_basis)
+    checked = CATALOG["checked"] or _stamp(CATALOG_CHECKED)
+    unverified = checked != time.strftime("%Y-%m-%d") and age is not None and age > STALE_DAYS
+    return {"newest": newest, "updated": updated, "checked": checked, "checking": CATALOG["running"],
+            "new_sets": CATALOG["new_sets"], "error": CATALOG["error"], "age_days": age,
+            "remind": bool(CATALOG["new_sets"]) or unverified,
+            "reason": "new_sets" if CATALOG["new_sets"] else "stale" if unverified else None}
 
 
 def start_prices():
@@ -988,6 +1109,8 @@ def main():
     stale = missing_seed_games()
     if stale:   # first start, a new game, or this version's seed has new cards: load the bundled cards right away
         start_setup("seed", stale)
+    if _stamp(CATALOG_CHECKED) != time.strftime("%Y-%m-%d"):   # new sets: look once a day
+        start_catalog_check()
     PRICES["updated"] = _prices_date()
     if PRICES["updated"] != time.strftime("%Y-%m-%d"):   # once a day
         start_prices()

@@ -29,6 +29,7 @@ import numpy as np
 HTTPS_PORT = 8443  # phone -> PC
 VIDEO_PORT = 8081  # scanner <- PC, localhost only
 CERT, KEY = Path("phone_cam.pem"), Path("phone_cam.key")
+CAPS = Path("phone_caps.json")   # what the phone's camera reports (written by the phone page)
 
 PAGE = b"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -56,6 +57,8 @@ button:active{transform:scale(.98)}button:disabled{opacity:.45}
 #go:disabled{opacity:1;background:rgba(61,220,151,.14);color:var(--good);border:1px solid rgba(61,220,151,.35);box-shadow:none}
 .row{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:10px}
 button.lit{background:rgba(255,213,74,.18);border-color:#ffd54a;color:#ffe48a}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
+#focusinfo{margin-top:8px;color:var(--muted);font-size:12px;text-align:center}
 #bright{margin-top:10px;padding:12px 14px;border-radius:14px;background:var(--card);border:1px solid var(--line)}
 #brLabel{font-size:12.5px;color:var(--muted);margin-bottom:8px}
 #br{width:100%;accent-color:var(--accent)}
@@ -65,6 +68,8 @@ button.lit{background:rgba(255,213,74,.18);border-color:#ffd54a;color:#ffe48a}
 <div class="frame"><video id="v" playsinline muted></video><div id="st">Tap Start with the Slinger empty</div><div id="lum"></div></div>
 <button id="go">Start camera</button>
 <div class="row"><button id="dimbtn">Dim screen</button><button id="relock">Relock</button><button id="torch" disabled>Torch</button></div>
+<div class="row2"><button id="focusmode">Focus: locked</button><button id="refocus">Refocus now</button></div>
+<div id="focusinfo"></div>
 <div id="bright" style="display:none"><div id="brLabel"></div><input id="br" type="range"></div>
 <p class="hint">Keep this page open and the phone awake. You'll hear a ping for every card added &mdash; two low beeps mean it's a duplicate.</p>
 <div id="dim">streaming &middot; tap to wake</div>
@@ -83,6 +88,49 @@ function pingPhone(dup){try{if(!actx)return;if(actx.state==='suspended')actx.res
 // Let auto exposure/white balance settle on the empty well, then freeze them (and focus)
 // so changing card colours or room light doesn't swing the picture. 'Relock' redoes this
 // after you adjust the lights.
+// Focus: 'locked' (default) freezes focus after measuring so it can't hunt while cards are swapped;
+// 'auto' leaves the phone's continuous autofocus running (try it if the picture looks soft -- a locked
+// focus is measured on the EMPTY well, i.e. on its floor, a little behind where a card sits).
+// "Refocus now" runs one fresh autofocus (put a card in the well first) and re-locks if locked.
+let focusAuto=false;try{focusAuto=localStorage.getItem('focusAuto')==='1';}catch(e){}
+function paintFocus(){document.getElementById('focusmode').textContent='Focus: '+(focusAuto?'auto':'locked');}
+function focusInfo(){
+  const tr=window.track;if(!tr)return;
+  const c=tr.getCapabilities?tr.getCapabilities():{},s=tr.getSettings?tr.getSettings():{},d=c.focusDistance;
+  const info={modes:c.focusMode||[],distance:d?[d.min,d.max]:null,now:s.focusMode||null,distanceNow:s.focusDistance==null?null:s.focusDistance,
+    autoOn:focusAuto,ua:navigator.userAgent.slice(0,160)};
+  document.getElementById('focusinfo').textContent=info.modes.length
+    ?'This phone\\u2019s focus: '+info.modes.join(', ')+(d?' \\u00B7 distance '+(+d.min).toFixed(2)+'\\u2013'+(+d.max).toFixed(2):'')
+    :'This phone doesn\\u2019t report focus controls (it focuses by itself).';
+  fetch('/caps',{method:'POST',body:JSON.stringify(info)}).catch(()=>{});   // lets the PC side see what this phone supports
+}
+async function applyFocus(o){try{await window.track.applyConstraints({advanced:[o]});return true;}catch(e){return false;}}
+async function refocus(){
+  const tr=window.track;if(!tr||window.__refocusing)return;window.__refocusing=true;
+  const btn=document.getElementById('refocus');btn.disabled=true;st.textContent='Focusing\\u2026';
+  try{
+    const c=tr.getCapabilities?tr.getCapabilities():{},has=m=>c.focusMode&&c.focusMode.includes&&c.focusMode.includes(m);
+    // wake the autofocus: one single-shot run where the phone offers it, else a short continuous run
+    if(has('single-shot'))await applyFocus({focusMode:'single-shot'});
+    else if(has('continuous'))await applyFocus({focusMode:'continuous'});
+    await new Promise(r=>setTimeout(r,1600));
+    const d=tr.getSettings().focusDistance;
+    if(focusAuto){if(has('continuous'))await applyFocus({focusMode:'continuous'});}
+    else if(has('manual')&&d!=null)await applyFocus({focusMode:'manual',focusDistance:d});
+    st.textContent='Focused'+(d!=null?' ('+(+d).toFixed(2)+')':'');
+  }finally{btn.disabled=false;window.__refocusing=false;focusInfo();}
+}
+document.getElementById('focusmode').onclick=async()=>{
+  focusAuto=!focusAuto;try{localStorage.setItem('focusAuto',focusAuto?'1':'0');}catch(e){}
+  paintFocus();
+  if(window.track){
+    const c=window.track.getCapabilities?window.track.getCapabilities():{};
+    if(focusAuto){if(c.focusMode&&c.focusMode.includes&&c.focusMode.includes('continuous'))await applyFocus({focusMode:'continuous'});focusInfo();}
+    else await refocus();   // locking: focus once on whatever is in the well now, then freeze
+  }
+};
+document.getElementById('refocus').onclick=refocus;
+paintFocus();
 async function lockCam(first){
   const tr=window.track,c=tr.getCapabilities?tr.getCapabilities():{},got=[];
   const set=async(o,n)=>{try{await tr.applyConstraints({advanced:[o]});got.push(n);}catch(e){}};
@@ -95,12 +143,17 @@ async function lockCam(first){
   const s=tr.getSettings();
   if(has('exposureMode','manual')&&s.exposureTime)await set({exposureMode:'manual',exposureTime:s.exposureTime,iso:s.iso},'exposure');
   if(has('whiteBalanceMode','manual')&&s.colorTemperature)await set({whiteBalanceMode:'manual',colorTemperature:s.colorTemperature},'white balance');
-  if(has('focusMode','manual')&&s.focusDistance)await set({focusMode:'manual',focusDistance:s.focusDistance},'focus');
+  if(focusAuto){if(has('focusMode','continuous'))await set({focusMode:'continuous'},'autofocus');}
+  else if(has('focusMode','manual')&&s.focusDistance)await set({focusMode:'manual',focusDistance:s.focusDistance},'focus');
   st.textContent='Locked: '+(got.filter(x=>x).join(', ')||'auto (this phone cannot lock)');
 }
 document.getElementById('dimbtn').onclick=()=>{dim.style.display='flex'};
 dim.onclick=()=>{dim.style.display='none'};
-document.getElementById('relock').onclick=async()=>{if(window.track){await lockCam();initBrightness();}};
+// One relock at a time: the Relock button and the scanner's auto-relock (POST /relock) share this path.
+let relocking=false;
+async function doRelock(){if(relocking||!window.track)return;relocking=true;
+  try{await lockCam();initBrightness();}finally{relocking=false;}}
+document.getElementById('relock').onclick=doRelock;
 // Torch (phone flashlight) probe + manual toggle. Chrome/Android exposes it as a track
 // capability on the rear camera; not every phone/browser does, so say so plainly.
 // Brightness slider: Android Chrome can't set the flash LED strength (torch is on/off only),
@@ -128,7 +181,7 @@ function initBrightness(){
   }else{wrap.style.display='none';return;}
   wrap.style.display='block';
 }
-let torchOn=false;
+let torchOn=false,setTorchFn=null;
 function initTorch(){
   const b=document.getElementById('torch');
   const c=window.track.getCapabilities?window.track.getCapabilities():{};
@@ -140,13 +193,18 @@ function initTorch(){
     catch(e){b.textContent='Torch error';}
   };
   b.onclick=()=>setTorch(!torchOn);
-  // The scanner can pulse the torch (quick on/off helps recognise cards that don't match straight away):
-  // poll the server for torch commands and apply any new one.
-  let seq=-1;
+  setTorchFn=setTorch;
+}
+// Polls the server for scanner commands (torch pulse, success ping, relock). Runs on every phone, torch or not.
+// The first poll only records the counters so old commands aren't replayed.
+function startCmdPoll(){
+  let seq=-1,rl=0,rf=0;
   setInterval(async()=>{try{const c=await (await fetch('/cmd',{cache:'no-store'})).json();
-    if(seq<0){seq=c.seq;pingSeq=c.ping;return;}
-    if(c.seq!==seq){seq=c.seq;if(c.torch!==torchOn)setTorch(c.torch);}
-    if(c.ping!==pingSeq){pingSeq=c.ping;pingPhone(c.dup);}}catch(e){}},120);
+    if(seq<0){seq=c.seq;pingSeq=c.ping;rl=c.relock;rf=c.refocus;return;}
+    if(c.seq!==seq){seq=c.seq;if(setTorchFn&&c.torch!==torchOn)setTorchFn(c.torch);}
+    if(c.ping!==pingSeq){pingSeq=c.ping;pingPhone(c.dup);}
+    if(c.relock!==rl){rl=c.relock;doRelock();}
+    if(c.refocus!==rf){rf=c.refocus;refocus();}}catch(e){}},120);
 }
 document.getElementById('go').onclick=async()=>{
   if(window.__started)return;window.__started=true;const gb=document.getElementById('go');gb.disabled=true;gb.textContent='Camera running';
@@ -160,6 +218,8 @@ document.getElementById('go').onclick=async()=>{
   await lockCam(true);
   initTorch();
   initBrightness();
+  startCmdPoll();
+  focusInfo();
   try{await navigator.wakeLock.request('screen');}catch(e){}
   const cv=document.createElement('canvas'),lc=document.createElement('canvas');lc.width=32;lc.height=18;
   setInterval(()=>{if(!v.videoWidth)return;const x=lc.getContext('2d');x.drawImage(v,0,0,32,18);
@@ -177,7 +237,7 @@ document.getElementById('go').onclick=async()=>{
 </script></body></html>"""
 
 _latest = {"jpg": None, "n": 0, "t": 0.0}
-_cmd = {"torch": False, "seq": 0, "ping": 0, "dup": False}  # torch command for the phone page (set by the scanner via POST :8081/torch)
+_cmd = {"torch": False, "seq": 0, "ping": 0, "dup": False, "relock": 0, "refocus": 0}  # torch command for the phone page (set by the scanner via POST :8081/torch)
 _cond = threading.Condition()
 
 
@@ -262,6 +322,16 @@ class PhoneHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path.startswith("/caps"):
+            # the phone page reports what its camera can do (focus modes...) -- small, fixed file name
+            if len(body) <= 4096:
+                try:
+                    CAPS.write_text(json.dumps(json.loads(body)))
+                except ValueError:
+                    pass
+            self.send_response(204)
+            self.end_headers()
+            return
         jpg = normalize(body)
         if jpg:
             with _cond:
@@ -281,6 +351,16 @@ class VideoHandler(BaseHTTPRequestHandler):
             # Scanner -> phone: a card was just added (dup=1 if it's a duplicate). The page plays a tone.
             _cmd["ping"] += 1
             _cmd["dup"] = "dup=1" in self.path
+            self.send_response(204)
+            self.end_headers()
+        elif self.path.startswith("/refocus"):
+            # Scanner / PC page -> phone: run one fresh autofocus (same as tapping "Refocus now").
+            _cmd["refocus"] += 1
+            self.send_response(204)
+            self.end_headers()
+        elif self.path.startswith("/relock"):
+            # Scanner -> phone: re-measure exposure/white balance/focus (same as tapping Relock).
+            _cmd["relock"] += 1
             self.send_response(204)
             self.end_headers()
         elif self.path.startswith("/torch"):

@@ -153,8 +153,14 @@ function paint(s) {
     : pr.updated ? "TCGplayer market prices from " + pr.updated : "Not downloaded yet";
   $("pPriceBtn").disabled = !!pr.running;
   const st = s.setup || {};
-  $("dData").className = "dot " + (st.ready ? "on" : "wait");
-  $("pData").textContent = st.running ? (st.phase || "Working…") : st.ready ? st.catalog_cards.toLocaleString() + " cards, " + st.hashed_cards.toLocaleString() + " recognisable" : "Not installed yet";
+  const cat = s.catalog || {};
+  const newest = Object.entries(cat.newest || {}).map(([g, x]) => (g === "pokemon" ? "Pokémon" : "One Piece") + ": " + x.name + (x.release ? " (" + x.release.replace(/\//g, "-") + ")" : "")).join(" · ");
+  const status = cat.checking ? "checking for new sets…" : cat.reason === "new_sets" ? "NEW SETS OUT: " + cat.new_sets.map(x => x.name).join(", ")
+    : cat.reason === "stale" ? "data is " + cat.age_days + " days old — check for new sets" : cat.checked ? "up to date as of " + cat.checked : "";
+  $("pData").innerHTML = st.running ? esc(st.phase || "Working…") : st.ready ? esc(st.catalog_cards.toLocaleString() + " cards, " + st.hashed_cards.toLocaleString() + " recognisable") +
+    (newest ? '<div class="faint" style="font-size:0.82rem">Newest sets: ' + esc(newest) + "</div>" : "") +
+    (status ? '<div style="font-size:0.82rem;color:' + (cat.remind ? "var(--warn)" : "var(--good)") + '">' + esc(status) + "</div>" : "") : "Not installed yet";
+  $("dData").className = "dot " + (cat.remind ? "wait" : st.ready ? "on" : "wait");
   $("pUpdate").disabled = !!st.running;
   $("phoneUrl").textContent = s.phone_url;
   $("phoneTag").innerHTML = '<i class="dot ' + (live ? "on" : s.camera ? "wait" : "off") + '"></i>' + (live ? "phone connected" : s.camera ? "waiting for phone" : "camera server off");

@@ -42,7 +42,7 @@
   </div>
   <div id="wrap">
     <section id="left" class="panel">
-      <div class="panel-head"><h2>Camera</h2><span class="pill" id="liveTag"><i class="dot off"></i>offline</span></div>
+      <div class="panel-head"><h2>Camera</h2><span style="display:flex;gap:8px;align-items:center"><button class="btn btn-sm" id="refocusBtn" title="Ask the phone to autofocus on what is in the Slinger now (put a card in first)">Refocus</button><span class="pill" id="liveTag"><i class="dot off"></i>offline</span></span></div>
       <div id="frameWrap" class="camframe stale">
         <img id="frame" src="live_cam.jpg" alt="">
         <div class="nofeed"><b>No live picture</b><span id="noFeedMsg">Start the scanner in the top bar, then tap <b>Start camera</b> on the phone.</span></div>
@@ -136,6 +136,10 @@ document.addEventListener("appstatus", e => {
   camLive = live;
   if (!live) $("frameWrap").classList.add("stale");
   $("noFeedMsg").innerHTML = !s.scanner ? "Press <b>Start</b> next to <b>Scanner</b> in the top bar." : "Waiting for the phone — open the phone page and tap <b>Start camera</b>.";
+  if (!$("refocusBtn").onclick) $("refocusBtn").onclick = async () => {
+    try { const r = await AppCtl.api("/api/refocus", {}); AppCtl.say(r.ok === false ? (r.error || "Couldn't refocus.") : r.message, 5000); }
+    catch (e) { AppCtl.say(String(e.message || e)); }
+  };
   $("liveTag").innerHTML = '<i class="dot ' + (live ? "on" : s.scanner ? "wait" : "off") + '"></i>' + (live ? "live" : s.scanner ? "waiting for phone" : "scanner off");
 });
 loadCards().then(() => showCard(cards.length - 1));

@@ -288,3 +288,15 @@ body.has-appbar { padding-top: var(--bar-h); }
 .copies .btn { width: 36px; padding: 0; justify-content: center; font-size: 1.1rem; }
 .copies b { min-width: 1.6em; text-align: center; font-size: 1.25rem; font-variant-numeric: tabular-nums; }
 .copies .cnote { color: var(--warn, #f5b84b); font-size: 0.82rem; }
+
+/* card-data reminder under the top bar (app.js) */
+#abNotice { display: none; position: fixed; top: var(--bar-h); left: 0; right: 0; z-index: 999; align-items: center; gap: 12px; padding: 8px 16px;
+  background: rgba(60, 40, 8, 0.92); border-bottom: 1px solid var(--warn-line); color: #ffe3b0; font-size: 0.86rem; backdrop-filter: blur(10px); }
+#abNotice.show { display: flex; }
+#abNotice .ab-ntext { flex: 1; min-width: 0; }
+#abNotice .ab-nbtn { font: inherit; font-size: 0.8rem; font-weight: 650; height: 28px; padding: 0 12px; border-radius: 999px; cursor: pointer; flex: none;
+  color: #0b0d14; background: var(--warn); border: 0; }
+#abNotice .ab-nbtn:disabled { opacity: 0.5; cursor: wait; }
+#abNotice .ab-nx { font: inherit; font-size: 1.1rem; line-height: 1; width: 26px; height: 26px; border-radius: 50%; cursor: pointer; flex: none; color: #ffe3b0; background: transparent; border: 1px solid var(--warn-line); }
+body.has-notice { padding-top: calc(var(--bar-h) + 44px); }
+@media (max-width: 640px) { #abNotice { flex-wrap: wrap; } body.has-notice { padding-top: calc(var(--bar-h) + 84px); } }
