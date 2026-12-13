@@ -17,7 +17,7 @@ a = Analysis(
     pathex=[str(ROOT)],
     datas=datas,
     # parts started as roles or imported lazily
-    hiddenimports=["sort_viewer", "phone_cam_server", "live_scanner", "finish_batch", "catalog_sync", "prices",
+    hiddenimports=["sort_viewer", "phone_cam_server", "live_scanner", "finish_batch", "catalog_sync", "prices", "scan_recorder",
                    "build_hash_index", "ingest_delver", "qrcode.image.svg"],
     excludes=["tkinter", "matplotlib", "IPython", "pytest"],
 )

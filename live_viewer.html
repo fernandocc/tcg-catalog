@@ -120,8 +120,7 @@ async function refreshStatus() {
   let st;
   try { st = await (await fetch("live_status.json?t=" + Date.now())).json(); }
   catch (e) { $("seeing").textContent = "Scanner not running"; $("seeing").className = "pill"; return; }
-  $("seeing").innerHTML = st.seeing ? icon("check") + esc(st.seeing.name) + ' <span class="faint">' + esc(st.seeing.set) + "</span>" : "No card in view";
-  $("seeing").className = "pill" + (st.seeing ? " good" : "");
+  seeingPill($("seeing"), st);
   $("framing").classList.toggle("show", camLive && st.framing === "no_well");
   const at = st.last_added ? st.last_added.at + "|" + st.last_added.card_id : "";
   if (lastAt === null) { lastAt = at; return; }
@@ -140,7 +139,7 @@ document.addEventListener("appstatus", e => {
     try { const r = await AppCtl.api("/api/refocus", {}); AppCtl.say(r.ok === false ? (r.error || "Couldn't refocus.") : r.message, 5000); }
     catch (e) { AppCtl.say(String(e.message || e)); }
   };
-  $("liveTag").innerHTML = '<i class="dot ' + (live ? "on" : s.scanner ? "wait" : "off") + '"></i>' + (live ? "live" : s.scanner ? "waiting for phone" : "scanner off");
+  $("liveTag").innerHTML = '<i class="dot ' + (live ? "on" : s.scanner ? "wait" : "off") + '"></i>' + (live ? "live" + (s.phone_fps ? " · " + s.phone_fps + " fps" : "") + (s.phone_cropped ? " · cropped" : "") : s.scanner ? "waiting for phone" : "scanner off");
 });
 loadCards().then(() => showCard(cards.length - 1));
 setInterval(refreshFrame, 300);

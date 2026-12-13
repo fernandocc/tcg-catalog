@@ -57,6 +57,7 @@
       <span id="sdmBox" title="Scanning one starter deck (or reprint set)? Its reprints look exactly like the original printings to the camera; this files them under the deck instead."><label for="sdm">Starter deck mode</label>
         <select id="sdm" class="field"><option value="">Off</option></select>
         <button class="btn btn-sm" id="sdmApply" style="display:none"></button></span>
+      <button class="btn btn-sm" id="recBtn" title="Saves the camera frame of every card added (and of cards that sit in view without being added) so the scanner's tests can replay real frames. Labelled automatically at Finish batch."></button>
       <span class="hint" id="sndNote"></span>
       <button class="btn" id="snd" title="Also ping on this computer (the phone already pings)"></button>
       <button class="btn" id="repBtn"><i data-icon="report"></i>Report</button>
@@ -202,6 +203,7 @@ function render() {
   $("imgwrap").innerHTML = c.image ? '<img src="' + esc(c.image) + '" alt="">' : '<div class="noimg">No image</div>';
   $("name").innerHTML = esc(c.name) + (c.number ? ' <span class="num">#' + esc(c.number) + "</span>" : "");
   $("meta").textContent = c.duplicate ? "Duplicate copy" : "New to your collection";
+  $("meta").insertAdjacentHTML("beforeend", numberNote(c));
   const sb = $("setbox");
   sb.textContent = c.needs_review ? "Needs review" + (c.reason ? " — " + c.reason : "") : c.set;
   sb.className = "setbadge" + (c.needs_review ? " review" : "");
@@ -263,6 +265,7 @@ async function loadSdm() {
     $("sdm").innerHTML = '<option value="">Off</option>' + p.sets.map(x =>
       '<option value="' + esc(x.id) + '"' + (x.id === p.prefer_set ? " selected" : "") + ">" + esc(x.name) + " (" + x.reprints + ")</option>").join("");
     $("sdmBox").classList.toggle("on", !!p.prefer_set);
+    recOn = !!p.record; paintRec(p.recordings);
   } catch (e) {}
 }
 async function setSdm(apply) {
@@ -276,6 +279,20 @@ async function setSdm(apply) {
   else if (prefer) AppCtl.say("Starter deck mode on: cards with a printing in " + $("sdm").selectedOptions[0].text.replace(/ \(\d+\)$/, "") + " are filed there.", 6000);
 }
 $("sdm").onchange = () => setSdm(false);
+/* ---------- "Save test frames" (scan_prefs.json record -> scan_recorder.py) ---------- */
+let recOn = false;
+function paintRec(r) {
+  $("recBtn").classList.toggle("on", recOn);
+  $("recBtn").innerHTML = icon("camera") + (recOn ? "Saving test frames" : "Save test frames") +
+    (r && r.labeled ? ' <span class="faint">· ' + r.labeled + "</span>" : "");
+}
+$("recBtn").onclick = async () => {
+  try {
+    const r = await AppCtl.api("/api/scan-prefs", { record: !recOn });
+    recOn = !!r.record; paintRec(r.recordings);
+    AppCtl.say(recOn ? "Saving the frame of every card added. They're labelled when you press Finish batch." : "Stopped saving test frames.", 5000);
+  } catch (e) { AppCtl.say(String(e.message || e)); }
+};
 $("sdmApply").onclick = () => setSdm(true);
 loadSdm();
 
@@ -287,12 +304,16 @@ function refreshFrame() {
   im.onload = () => { $("frame").src = im.src; lastFrameOk = Date.now(); $("frameWrap").classList.remove("stale"); };
   im.src = "live_cam.jpg?t=" + Date.now();
 }
+let lastChecks = null;
 async function refreshStatus() {
   let st;
   try { st = await (await fetch("live_status.json?t=" + Date.now())).json(); }
   catch (e) { $("seeing").textContent = "Scanner not running"; $("seeing").className = "pill"; return; }
-  $("seeing").innerHTML = st.seeing ? icon("check") + esc(st.seeing.name) + ' <span class="faint">' + esc(st.seeing.set) + "</span>" : "No card in view";
-  $("seeing").className = "pill" + (st.seeing ? " good" : "");
+  seeingPill($("seeing"), st);
+  if (st.checks !== undefined && st.checks !== lastChecks) {   // a number check finished: show its result
+    if (lastChecks !== null) { await loadCards(); render(); }
+    lastChecks = st.checks;
+  }
   $("framing").classList.toggle("show", camLive && st.framing === "no_well");
   showFinishes($("finSeen"), st.seeing && st.seeing.card_id);
   const at = st.last_added ? st.last_added.at + "|" + st.last_added.card_id : "";
@@ -314,7 +335,7 @@ document.addEventListener("appstatus", e => {
     try { const r = await AppCtl.api("/api/refocus", {}); AppCtl.say(r.ok === false ? (r.error || "Couldn't refocus.") : r.message, 5000); }
     catch (e) { AppCtl.say(String(e.message || e)); }
   };
-  $("liveTag").innerHTML = '<i class="dot ' + (live ? "on" : s.scanner ? "wait" : "off") + '"></i>' + (live ? "live" : s.scanner ? "waiting for phone" : "scanner off");
+  $("liveTag").innerHTML = '<i class="dot ' + (live ? "on" : s.scanner ? "wait" : "off") + '"></i>' + (live ? "live" + (s.phone_fps ? " · " + s.phone_fps + " fps" : "") + (s.phone_cropped ? " · cropped" : "") : s.scanner ? "waiting for phone" : "scanner off");
 });
 loadCards().then(() => { i = Math.max(0, cards.length - 1); render(); });
 setInterval(refreshFrame, 300);

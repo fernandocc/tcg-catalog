@@ -43,6 +43,13 @@ batch = f"batch{max(nums, default=0) + 1}"
 backup = f"collection.db.{'discarded' if discard else batch}-{time.strftime('%Y%m%d-%H%M%S')}"
 shutil.copy("collection.db", backup)
 
+import scan_recorder   # "Save test frames": label this batch's saved frames while its scans still exist
+if discard:
+    scan_recorder.discard_pending()
+    frames = None
+else:
+    frames = scan_recorder.harvest(db)
+
 if not discard:
     db.execute("""INSERT INTO prior_collection
         SELECT card_id, variant, condition, language, qty, ? FROM collection""", (batch,))
@@ -51,6 +58,7 @@ for t in ("scan_log", "collection", "imports", "unmatched"):
 db.commit()
 
 Path("viewer_data.json").write_text("[]")
+Path("number_checks.json").unlink(missing_ok=True)   # keyed by scan id, and scan ids start over
 Path("live_last_committed.json").unlink(missing_ok=True)
 for f in list(Path("out").glob("*.csv")) + list(Path("out/sets").glob("*.csv")):
     f.unlink()
@@ -64,4 +72,6 @@ if discard:
     print(f"Discarded {n_scans} scans (a copy is kept in {backup}); nothing was added to the collection")
 else:
     print(f"{batch}: {n_scans} scans backed up to {backup}")
+    if frames and any(frames):
+        print(f"test frames: {frames[0]} labeled, {frames[1]} from wrong adds kept for review in recordings/review/")
 print(f"prior_collection now holds {total[0]} distinct cards / {total[1]} copies across all finished batches")

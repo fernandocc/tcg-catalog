@@ -24,9 +24,11 @@ exactly like Delver-sourced scans already require.
 """
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
+import unicodedata
 import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
@@ -35,10 +37,11 @@ import cv2
 import numpy as np
 from PIL import Image
 
+import card_number
 import collection_core as core
+import scan_recorder
 from build_hash_index import MASKED_GAMES, fingerprint
 
-LIVE_FRAME_PATH = Path("live_frame.jpg")
 LIVE_CAM_PATH = Path("live_cam.jpg")   # camera view only (with the detector outline) for the web pages
 LIVE_STATUS_PATH = Path("live_status.json")
 LIVE_FRAME_INTERVAL = 0.15  # seconds -- throttles disk writes for the web preview, not the scan loop itself
@@ -78,14 +81,22 @@ TORCH_AFTER_FRAMES = 10      # consecutive detected-but-unmatched frames before 
 TORCH_PULSE_SECONDS = 0.9    # how long the torch stays on (also turns off the moment a match is found)
 TORCH_COOLDOWN = 5.0         # minimum seconds between pulses (heat, and don't strobe)
 MATCH_DISTANCE_THRESHOLD = 160
+# The winner must also beat the closest DIFFERENT card (other printings of the same card don't count)
+# by this much. A card that isn't in the catalog (a set newer than the card data) sits about equally
+# far from several cards -- margin ~0-10 -- so without this it was added as its nearest look-alike
+# (Koala -> Techno Radar, Cacnea -> Electrike). Real matches stand out: median margin ~60. Simulated
+# 12-frame sessions (tests/test_matching.py): uncatalogued cards wrongly added 10.7% -> 0.7%,
+# known cards still 98% right. Margin 30 starts losing real cards.
+MATCH_MARGIN = 25
 # Best-of-frames voting (foil/glare tolerance): glare shifts frame to frame, so a
 # foil that misses on most frames still matches cleanly on some. Each frame's
 # top-1 candidate casts a vote (even above-threshold ones); a card commits once it
-# wins BEST_MIN_VOTES of the last BEST_WINDOW frames AND its best distance in that
-# window is within MATCH_DISTANCE_THRESHOLD.
+# wins BEST_MIN_VOTES of the last BEST_WINDOW frames AND its best frame in that
+# window is within MATCH_DISTANCE_THRESHOLD with MATCH_MARGIN. 3 votes (was 5) is
+# safe now that the margin rejects look-alikes: a card is added in ~3.2 frames
+# instead of ~5 at realistic camera quality.
 BEST_WINDOW = 12
-BEST_MIN_VOTES = 5
-STABLE_FRAMES = 8  # consecutive frames the same card must win before committing
+BEST_MIN_VOTES = 3
 WARP_SIZE = (245, 342)  # matches the reference images' own aspect/size
 # Games whose catalog has one card per PRINTING (One Piece: base, reprint, Jolly Roger foil, parallel...).
 # Printings of the same card number whose pictures are this close are the same artwork -- the camera
@@ -94,6 +105,22 @@ WARP_SIZE = (245, 342)  # matches the reference images' own aspect/size
 LOOKALIKE_GAMES = ("onepiece",)
 LOOKALIKE_DISTANCE = 100
 FAST_COMMIT_DISTANCE = 115  # two consecutive frames with the same top-1 this close commit without waiting for the vote window
+SINGLE_FRAME_DISTANCE = 90  # one frame this close AND this far ahead of every other card commits on its own
+SINGLE_FRAME_MARGIN = 60
+# Frame averaging: while the card sits still (detector corners held by the deadband, so consecutive
+# warps line up pixel for pixel), the last AVERAGE_FRAMES warps are averaged before hashing --
+# cancels sensor noise and JPEG speckle. 1 = off. See tests/test_matching.py for the measured effect.
+AVERAGE_FRAMES = int(os.environ.get("AVERAGE_FRAMES", "3"))
+# Second look: when the fingerprint can't decide (too far, or several cards about as close), compare
+# feature points (ORB + RANSAC) against the RERANK_TOP_K closest cards' reference pictures. A card with
+# RERANK_MIN_INLIERS geometrically consistent matches, RERANK_LEAD times more than any other card,
+# counts as a clear frame for the vote. Only for frames within RERANK_MAX_DISTANCE (beyond that nothing
+# in the shortlist is plausible). RERANK=0 disables.
+RERANK = os.environ.get("RERANK", "1") != "0"
+RERANK_TOP_K = 8
+RERANK_MAX_DISTANCE = 215
+RERANK_MIN_INLIERS = 20
+RERANK_LEAD = 2.0
 REARM_EMPTY_FRAMES = 3      # consecutive frames with a visibly empty well before the same card may be scanned again
 WELL_LOCK_AGREE = 20        # consecutive agreeing well detections before the (fixed) rig well is locked
 WELL_LOCK_RECHECK = 10      # a locked well is only re-detected every Nth frame
@@ -105,6 +132,16 @@ RELOCK_COOLDOWN = 20.0      # seconds between relocks
 RELOCK_SETTLE = 4.0         # seconds the phone page needs to re-measure
 RELOCK_REF_FRAMES = 10
 SCAN_RECORD = os.environ.get("SCAN_RECORD")  # directory to save raw frames into for offline tuning (off by default)
+# Phone crop: once the well is locked, the phone is told to paint everything outside it (plus CROP_PAD
+# of its size) flat grey -- a flat area costs next to nothing in a JPEG, so frames get much smaller and
+# faster to send, while their size and coordinates stay the same for the scanner. Dropped again when the
+# well is lost (phone moved). PHONE_CROP=0 disables. Only with the phone_cam_server.py source.
+PHONE_CROP = os.environ.get("PHONE_CROP", "1") != "0"
+CROP_PAD = 0.10
+# Number check (card_number.py): read the printed card number after each add, on a background thread,
+# to pick the right printing of same-artwork reprints and flag cards whose number fits no printing.
+# Only when the OCR package is installed; NUMBER_CHECK=0 disables.
+NUMBER_CHECK = os.environ.get("NUMBER_CHECK", "1") != "0" and card_number.available()
 SCAN_RECORD_MAX = 2000
 
 
@@ -123,6 +160,17 @@ def _pack(bits):
     return np.packbits(bits, axis=-1).view(np.uint64)
 
 
+def card_identity(game_id, name):
+    """Which catalog rows are the SAME card for the margin test: game + base name without printing
+    suffixes ("Kaya (Reprint)", "Nami - OP01-016 (Ultra Deck...)", "Professor's Research [Professor
+    Oak]"), ignoring accents, case and punctuation. Reprints/parallels of one card must not count as
+    its rivals, or a card with several printings could never show a margin."""
+    t = (name or "").replace("\u2640", " F").replace("\u2642", " M")   # Nidoran♀ / Nidoran♂
+    t = re.sub(r"\(.*?\)|\[.*?\]|\s-\s.*$", "", t)
+    t = "".join(ch for ch in unicodedata.normalize("NFD", t) if unicodedata.category(ch) != "Mn").lower()
+    return f"{game_id}:{re.sub(r'[^a-z0-9]', '', t)}"
+
+
 def load_hash_index(db):
     rows = db.execute("""
         SELECT h.card_id, h.phash, h.dhash, c.name, s.name, g.name, c.game_id, c.number
@@ -132,8 +180,9 @@ def load_hash_index(db):
         LEFT JOIN games g ON g.id = c.game_id""").fetchall()
     if not rows:
         sys.exit("No reference hashes found -- run build_hash_index.py first.")
-    card_ids, phashes, dhashes, names, sets, games, groups = [], [], [], [], [], [], {}
+    card_ids, phashes, dhashes, names, sets, games, groups, idents = [], [], [], [], [], [], {}, []
     for k, (card_id, phash_hex, dhash_hex, name, set_name, game_name, game_id, number) in enumerate(rows):
+        idents.append(card_identity(game_id, name))
         if game_id in LOOKALIKE_GAMES and number:
             groups.setdefault((game_id, number), []).append(k)
         card_ids.append(card_id)
@@ -151,6 +200,8 @@ def load_hash_index(db):
         "games": games,
     }
     index["canon"] = _lookalike_canon(index, groups, np.array(phashes, dtype=np.uint8), np.array(dhashes, dtype=np.uint8))
+    # same-card groups for the margin test, as small ints (fast to compare per frame)
+    index["ident"] = np.unique(np.array(idents), return_inverse=True)[1].astype(np.int32)
     # rows fingerprinted with the watermark band masked (see build_hash_index.MASKED_GAMES)
     index["masked"] = np.flatnonzero([cid.split(":", 1)[0] in MASKED_GAMES for cid in card_ids])
     return index
@@ -187,14 +238,17 @@ def _distances(index, img, masked, rows=slice(None)):
 
 
 def best_match(index, img):
-    """Best catalog candidate for an upright card picture: (index row, combined distance).
+    """Best catalog candidate for an upright card picture: (index row, combined distance, margin), the
+    margin being how much closer it is than the closest DIFFERENT card (see MATCH_MARGIN).
     Rows of watermark-masked games are compared against the masked picture."""
     combined = _distances(index, img, False)
     rows = index["masked"]
     if len(rows):
         combined[rows] = _distances(index, img, True, rows)
     i = int(np.argmin(combined))
-    return int(index["canon"][i]), int(combined[i])
+    ident = index["ident"]
+    rival = int(combined[ident != ident[i]].min())
+    return int(index["canon"][i]), int(combined[i]), rival - int(combined[i])
 
 
 def order_corners(pts):
@@ -501,23 +555,6 @@ def smooth_corners(corners):
     return c
 
 
-_closeup_prev = None
-
-
-def smooth_closeup(warped):
-    """Display-only temporal blend of the closeup panel (matching still uses the
-    raw warp). Resets when the card changes or disappears so it never ghosts."""
-    global _closeup_prev
-    if warped is None:
-        _closeup_prev = None
-        return None
-    cur = warped.astype("float32")
-    if _closeup_prev is not None and np.abs(cur - _closeup_prev).mean() < 25:
-        cur = 0.12 * cur + 0.88 * _closeup_prev
-    _closeup_prev = cur
-    return cur.astype("uint8")
-
-
 def warp_card(frame, corners):
     src = order_corners(corners)
     w, h = WARP_SIZE
@@ -532,14 +569,25 @@ def _load_last_committed():
     except (FileNotFoundError, json.JSONDecodeError):
         return None
 
+_prefs_cache = {"mtime": None, "data": {}}
+
+
+def scan_prefs():
+    """scan_prefs.json (Scan & Sort page: starter deck mode, "Save test frames"), re-read when it changes."""
+    try:
+        mtime = Path("scan_prefs.json").stat().st_mtime
+        if mtime != _prefs_cache["mtime"]:
+            _prefs_cache.update(mtime=mtime, data=json.loads(Path("scan_prefs.json").read_text()))
+    except (OSError, ValueError):
+        _prefs_cache.update(mtime=None, data={})
+    return _prefs_cache["data"]
+
+
 def preferred_printing(card_id, name, set_name):
     """Starter deck mode (Scan & Sort page -> scan_prefs.json, re-read on every add): if the
     matched card also has a printing in the chosen set, file the scan under that printing --
     a starter deck's reprints look exactly like the originals to the camera."""
-    try:
-        prefer = json.loads(Path("scan_prefs.json").read_text()).get("prefer_set")
-    except (OSError, ValueError):
-        prefer = None
+    prefer = scan_prefs().get("prefer_set")
     if not prefer:
         return card_id, name, set_name
     db = sqlite3.connect(DB)
@@ -553,9 +601,11 @@ def preferred_printing(card_id, name, set_name):
 
 
 def commit_card(card_id, name, set_name):
+    """Add one copy to the batch. Returns (is_duplicate, scan_log id of the new scan)."""
     db = sqlite3.connect(DB)
     try:
         action = core.ingest_live_scan(db, card_id, variant="normal")
+        scan_id = db.execute("SELECT MAX(id) FROM scan_log").fetchone()[0]
         core.report(db)
         from sort_viewer import build_data
         cards = build_data(db)
@@ -564,7 +614,7 @@ def commit_card(card_id, name, set_name):
     finally:
         db.close()
     print(f"[{action}] {name} ({set_name})" + ("  DUPLICATE" if is_dup else ""))
-    return is_dup
+    return is_dup, scan_id
 
 
 def send_ping(base, is_dup):
@@ -582,6 +632,46 @@ def set_torch(base, on):
         pass  # torch is a nice-to-have; never let it interrupt scanning
 
 
+number_checks_done = 0   # bumped when a number check finishes; in live_status.json so Scan & Sort reloads
+
+
+def _number_checked(scan_id, status, card_id):
+    """Number check finished: move the scan if the number fits another printing, refresh the sorter data."""
+    global number_checks_done
+    db = sqlite3.connect(DB, timeout=10)
+    try:
+        if status == "switch":
+            core.set_card(db, scan_id, card_id)
+            core.report(db)
+            print(f"number check: scan {scan_id} moved to {card_id}", flush=True)
+        from sort_viewer import build_data
+        _atomic_write(Path("viewer_data.json"), json.dumps(build_data(db)))
+    finally:
+        db.close()
+    number_checks_done += 1
+
+
+def crop_for(well, shape, pad=CROP_PAD):
+    """The phone-crop rectangle for a well (x, y, w, h in the scanner's portrait frame of `shape`), as
+    normalised (u0, v0, u1, v1) in the STREAM's landscape frame (the scanner turns the stream 90 degrees
+    clockwise: stream x = portrait y, stream y = height - 1 - portrait x)."""
+    rh, rw = shape[:2]
+    x, y, w, h = well
+    p = pad * max(w, h)
+    a0, a1 = max(0.0, (x - p) / rw), min(1.0, (x + w + p) / rw)
+    b0, b1 = max(0.0, (y - p) / rh), min(1.0, (y + h + p) / rh)
+    return tuple(round(t, 4) for t in (b0, 1 - a1, b1, 1 - a0))
+
+
+def post_crop(base, rect):
+    """Tell the phone to grey out everything outside rect (None: send the whole picture again)."""
+    q = "off=1" if rect is None else "u0={}&v0={}&u1={}&v1={}".format(*rect)
+    try:
+        urllib.request.urlopen(urllib.request.Request(f"{base}/crop?{q}", method="POST"), timeout=0.5).read()
+    except Exception:
+        pass
+
+
 def post_relock(base, what="relock"):
     """Ask the phone page to re-measure exposure/white balance/focus (/relock), or just run one
     fresh autofocus (/refocus -- used when the card looks soft: see phone_cam_server.py)."""
@@ -592,24 +682,44 @@ def post_relock(base, what="relock"):
 
 
 def decide_match(votes):
-    """Consensus over recent per-frame top-1 results [(index or None, distance or None), ...]:
-    the card that is top-1 on the most frames of the window, if it has BEST_MIN_VOTES of them and its
-    best distance is within MATCH_DISTANCE_THRESHOLD -- or the same card top-1 on the last two frames
-    both within FAST_COMMIT_DISTANCE. Returns the candidate index or None."""
+    """Consensus over recent per-frame top-1 results [(index, distance, margin) or (None, None, None)]:
+      * the card that is top-1 on the most frames of the window, once it has BEST_MIN_VOTES of them and
+        its best frame is within MATCH_DISTANCE_THRESHOLD with a margin of MATCH_MARGIN; or
+      * the same card top-1 on the last two frames, both within FAST_COMMIT_DISTANCE and MATCH_MARGIN; or
+      * the last frame alone within SINGLE_FRAME_DISTANCE and SINGLE_FRAME_MARGIN.
+    Returns the candidate index or None."""
     tally = {}
-    for vi, vd in votes:
+    for vi, vd, vm in votes:
         if vi is not None:
-            t = tally.setdefault(vi, [0, vd])
+            t = tally.setdefault(vi, [0, vd, vm])
             t[0] += 1
-            t[1] = min(t[1], vd)
+            if vd < t[1]:
+                t[1], t[2] = vd, vm
     if tally:
-        ci, (n_votes, best_d) = max(tally.items(), key=lambda kv: kv[1][0])
-        if n_votes >= BEST_MIN_VOTES and best_d <= MATCH_DISTANCE_THRESHOLD:
+        ci, (n_votes, best_d, best_m) = max(tally.items(), key=lambda kv: kv[1][0])
+        if n_votes >= BEST_MIN_VOTES and best_d <= MATCH_DISTANCE_THRESHOLD and best_m >= MATCH_MARGIN:
             return ci
     if len(votes) >= 2:
-        (a, da), (b, db) = votes[-2], votes[-1]
-        if a is not None and a == b and da <= FAST_COMMIT_DISTANCE and db <= FAST_COMMIT_DISTANCE:
+        (a, da, ma), (b, db, mb) = votes[-2], votes[-1]
+        if a is not None and a == b and max(da, db) <= FAST_COMMIT_DISTANCE and min(ma, mb) >= MATCH_MARGIN:
             return a
+    if votes:
+        c, dc, mc = votes[-1]
+        if c is not None and dc <= SINGLE_FRAME_DISTANCE and mc >= SINGLE_FRAME_MARGIN:
+            return c
+    return None
+
+
+def why_not(dist, margin):
+    """Why a card in view isn't being added (for the web pages): 'far' = no catalog card looks like it
+    (often a set newer than the card data, or glare/blur), 'ambiguous' = several cards look about as
+    close, None = it qualifies and is just collecting frames."""
+    if dist is None:
+        return None
+    if dist > MATCH_DISTANCE_THRESHOLD:
+        return "far"
+    if margin < MATCH_MARGIN:
+        return "ambiguous"
     return None
 
 
@@ -703,20 +813,124 @@ ROTATIONS = (None, Image.ROTATE_90, Image.ROTATE_180, Image.ROTATE_270)
 def match_card(index, pil_img, first_rot=None):
     """Best match over the 4 orientations (perceptual hashes aren't rotation-invariant and the card can
     land in the frame at any of them). Tries first_rot first and stops there if it is a good match.
-    Returns (candidate index, distance, rotation number)."""
+    Returns (candidate index, distance, rotation number, margin)."""
     order = list(range(4))
     if first_rot is not None:
         order.remove(first_rot)
         order.insert(0, first_rot)
-    best = (None, None, None)
+    best = (None, None, None, None)
     for r in order:
         rotation = ROTATIONS[r]
-        i2, d2 = best_match(index, pil_img if rotation is None else pil_img.transpose(rotation))
+        i2, d2, m2 = best_match(index, pil_img if rotation is None else pil_img.transpose(rotation))
         if best[1] is None or d2 < best[1]:
-            best = (i2, d2, r)
-        if first_rot is not None and r == first_rot and d2 <= MATCH_DISTANCE_THRESHOLD:
+            best = (i2, d2, r, m2)
+        if first_rot is not None and r == first_rot and d2 <= MATCH_DISTANCE_THRESHOLD and m2 >= MATCH_MARGIN:
             break
     return best
+
+
+def shortlist(index, img, k):
+    """The k closest catalog rows to an upright card picture, one per card (best printing), best first."""
+    d = _distances(index, img, False)
+    rows = index["masked"]
+    if len(rows):
+        d[rows] = _distances(index, img, True, rows)
+    order = np.argsort(d)
+    out, seen = [], set()
+    for r in order[:k * 6]:
+        if index["ident"][r] not in seen:
+            seen.add(index["ident"][r])
+            out.append(int(r))
+            if len(out) == k:
+                break
+    return out, d
+
+
+class Reranker:
+    """Second look by feature points: ORB keypoints of the camera's card picture matched against the
+    shortlisted cards' reference pictures, counting matches that agree on one homography (RANSAC).
+    Reference keypoints are computed once per card and cached."""
+
+    def __init__(self, index, image_dir=Path("image_cache")):
+        self.index, self.dir = index, Path(image_dir)
+        self.orb = cv2.ORB_create(nfeatures=600, fastThreshold=12)
+        self.bf = cv2.BFMatcher(cv2.NORM_HAMMING)
+        self.refs = {}
+
+    def _features(self, gray):
+        kp, des = self.orb.detectAndCompute(gray, None)
+        return (np.float32([k.pt for k in kp]), des) if des is not None and len(kp) >= 8 else None
+
+    def _ref(self, row):
+        if row not in self.refs:
+            img = cv2.imread(str(self.dir / (self.index["card_ids"][row].replace(":", "_") + ".jpg")), cv2.IMREAD_GRAYSCALE)
+            self.refs[row] = None if img is None else self._features(cv2.resize(img, WARP_SIZE, interpolation=cv2.INTER_AREA))
+            if len(self.refs) > 4000:      # bounded memory on long sessions
+                self.refs.pop(next(iter(self.refs)))
+        return self.refs[row]
+
+    def inliers(self, query, row):
+        ref = self._ref(row)
+        if query is None or ref is None:
+            return 0
+        pairs = self.bf.knnMatch(query[1], ref[1], k=2)
+        good = [m for m, *n in pairs if n and m.distance < 0.75 * n[0].distance]
+        if len(good) < 8:
+            return 0
+        _, mask = cv2.findHomography(query[0][[m.queryIdx for m in good]], ref[0][[m.trainIdx for m in good]], cv2.RANSAC, 6.0)
+        return 0 if mask is None else int(mask.sum())
+
+    def check(self, upright_bgr):
+        """(row, inliers) of the shortlisted card the feature points clearly pick, else (None, best inliers)."""
+        img = Image.fromarray(cv2.cvtColor(upright_bgr, cv2.COLOR_BGR2RGB))
+        rows, _ = shortlist(self.index, img, RERANK_TOP_K)
+        query = self._features(cv2.cvtColor(upright_bgr, cv2.COLOR_BGR2GRAY))
+        scores = sorted(((self.inliers(query, r), r) for r in rows), reverse=True)
+        (best, row), runner = scores[0], (scores[1][0] if len(scores) > 1 else 0)
+        if best >= RERANK_MIN_INLIERS and best >= RERANK_LEAD * max(runner, 1):
+            return row, best
+        return None, best
+
+
+def _upright(bgr, rot):
+    """The warp turned by match_card's rotation number (PIL transpose semantics), as BGR."""
+    return bgr if not rot else np.ascontiguousarray(np.rot90(bgr, k=rot))
+
+
+class CardMatcher:
+    """Everything that happens to one warped card picture per frame -- averaging, fingerprint match over
+    the 4 rotations, second look, the vote -- in one place, shared by the live loop and the tests."""
+
+    def __init__(self, index, average=None, rerank=None, image_dir=Path("image_cache")):
+        self.index = index
+        self.average = AVERAGE_FRAMES if average is None else average
+        self.reranker = Reranker(index, image_dir) if (RERANK if rerank is None else rerank) else None
+        self.reset()
+
+    def reset(self):
+        """Forget the votes (card taken away / committed card re-armed)."""
+        self.votes, self.recent, self.last_rot = [], [], None
+        self.reranked = 0
+
+    def frame(self, warped=None, steady=False):
+        """One frame. warped = the card picture (None: no card in view); steady = the detector's corners
+        didn't move since the last frame. Returns (candidate to commit or None, this frame's (i, dist, margin))."""
+        if warped is None:
+            self.recent, self.last_rot = [], None
+            top = (None, None, None)
+        else:
+            self.recent = (self.recent + [warped])[-self.average:] if steady else [warped]
+            img = warped if len(self.recent) == 1 else np.mean(self.recent, axis=0).round().astype(np.uint8)
+            i, d, self.last_rot, m = match_card(self.index, Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)), self.last_rot)
+            top = (i, d, m)
+            if self.reranker and why_not(d, m) and d <= RERANK_MAX_DISTANCE:
+                row, _ = self.reranker.check(_upright(img, self.last_rot))
+                if row is not None:
+                    self.reranked += 1
+                    ci = int(self.index["canon"][row])
+                    top = (ci, min(d if ci == i else MATCH_DISTANCE_THRESHOLD, MATCH_DISTANCE_THRESHOLD), MATCH_MARGIN)
+        self.votes = (self.votes + [top])[-BEST_WINDOW:]
+        return decide_match(self.votes), top
 
 
 def main():
@@ -729,10 +943,12 @@ def main():
     db = sqlite3.connect(DB)
     index = load_hash_index(db)
     db.close()
-    print(f"Loaded {len(index['card_ids'])} reference hashes.")
+    print(f"Loaded {len(index['card_ids'])} reference hashes."
+          + (" Number check on." if NUMBER_CHECK else ""))
 
+    is_file = isinstance(source, str) and Path(source).is_file()   # a recorded video (tests): stop at its end
     cap = cv2.VideoCapture(source)
-    if isinstance(source, str):
+    if isinstance(source, str) and not is_file:
         # A stream URL (the phone page may not have started yet): keep retrying instead of exiting.
         while not cap.isOpened():
             print(f"Waiting for the camera stream at {source} (tap Start on the phone page)...", flush=True)
@@ -743,8 +959,7 @@ def main():
 
     miss_streak = 0
     empty_run = 0         # consecutive frames with the well in view and empty
-    last_rot = None       # rotation that produced the last frame's best match (tried first next frame)
-    votes = []            # recent (index, distance) top-1 per frame, for best-of-frames voting
+    matcher = CardMatcher(index)   # averaging, rotations, second look and the vote window
     last_committed = _load_last_committed()  # survives restarts -- see LAST_COMMITTED_PATH note above
     flash_until = 0
     flash_text = ""
@@ -767,13 +982,17 @@ def main():
         print("Torch assist on: will pulse the flashlight when a detected card isn't matching.", flush=True)
     monitor = RelockMonitor()
     recorder = FrameRecorder(SCAN_RECORD) if SCAN_RECORD else None
+    saver = scan_recorder.Recorder()   # "Save test frames" (scan_prefs.json "record")
+    crop_sent = None                   # phone crop currently asked for
+    if cam_base and PHONE_CROP:
+        post_crop(cam_base, None)      # a crop left over from an earlier run refers to an old well
     stream_lost = False
 
     while True:
         ok, frame = cap.read()
         if not ok:
-            if isinstance(source, int):
-                print("Frame read failed, stopping.")
+            if isinstance(source, int) or is_file:
+                print("End of video." if is_file else "Frame read failed, stopping.")
                 break
             if not stream_lost:
                 print("Camera stream lost -- reconnecting...", flush=True)
@@ -786,33 +1005,35 @@ def main():
             print("Camera stream is back.", flush=True)
             stream_lost = False
         frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
-        raw = frame.copy() if recorder else None  # kept clean: the outline is drawn on `frame` below
+        record = bool(scan_prefs().get("record"))
+        raw = frame.copy() if (recorder or record) else None  # kept clean: the outline is drawn on `frame` below
         force_tag = ""
 
         corners, well = detect_card(frame)
         well_base = last_well_base
+        held = _smooth_prev
         corners = smooth_corners(corners)
+        steady = corners is not None and corners is held   # deadband held the corners: warps line up
         warped = None
         sharpness = None
-        frame_top = (None, None)
+        frame_top = (None, None, None)
         # only a well that is visibly empty counts: a card the detector merely lost must not re-arm (double add)
         empty_run = empty_run + 1 if (corners is None and last_well_empty) else 0
         if empty_run == REARM_EMPTY_FRAMES:
             # the card was taken away: allow it to be scanned again and forget its stale votes
-            last_committed, votes = None, []
+            last_committed = None
+            matcher.reset()
         if corners is not None:
             warped = warp_card(frame, corners)
             sharpness = float(cv2.Laplacian(cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
-            pil_img = Image.fromarray(cv2.cvtColor(warped, cv2.COLOR_BGR2RGB))
-            i, dist, last_rot = match_card(index, pil_img, last_rot)
-            frame_top = (i, dist)
-        else:
-            last_rot = None
-
-        votes.append(frame_top)
-        votes = votes[-BEST_WINDOW:]
+        ci, frame_top = matcher.frame(warped, steady)
+        if cam_base and PHONE_CROP:
+            want = crop_for(well, frame.shape) if (well is not None and well_is_locked()) else \
+                (None if well_missing_run > WELL_MISS_LIMIT else crop_sent)
+            if want != crop_sent:
+                post_crop(cam_base, want)
+                crop_sent = want
         match_card_id = match_i = None
-        ci = decide_match(votes)
         if ci is not None:
             match_i, match_card_id = ci, index["card_ids"][ci]
         if corners is not None:
@@ -820,7 +1041,13 @@ def main():
 
         if match_card_id and match_card_id != last_committed:
             add_id, name, set_name = preferred_printing(match_card_id, index["names"][match_i], index["sets"][match_i])
-            is_dup = commit_card(add_id, name, set_name)
+            is_dup, scan_id = commit_card(add_id, name, set_name)
+            if record:
+                saver.added(scan_id, add_id, raw)
+            if NUMBER_CHECK and corners is not None:
+                card_number.check_in_background(DB, scan_id, add_id,
+                                                card_number.card_picture(raw if raw is not None else frame, corners, order_corners),
+                                                matcher.last_rot or 0, card_identity, _number_checked)
             if cam_base:
                 send_ping(cam_base, is_dup)
             last_committed = match_card_id
@@ -828,6 +1055,10 @@ def main():
             last_added = {"name": name, "set": set_name, "at": time.strftime("%H:%M:%S"), "card_id": add_id}
             flash_text, flash_sub = f"ADDED: {name}", set_name
             flash_until = time.time() + 2
+
+        if record:   # a card in view that isn't being added (matched/held cards don't count)
+            saver.frame(corners is not None and match_card_id is None, raw,
+                        index["card_ids"][frame_top[0]] if frame_top[0] is not None else None)
 
         # Torch assist (see TORCH_* constants)
         if torch_base:
@@ -860,7 +1091,8 @@ def main():
         # frame lets the same card commit again.
         miss_streak = miss_streak + 1 if match_card_id is None else 0
         if miss_streak == REARM_MISS_FRAMES:
-            last_committed, votes = None, []
+            last_committed = None
+            matcher.reset()
 
         if time.time() < flash_until:
             title, subtitle, color = flash_text, flash_sub, (0, 255, 255)
@@ -883,26 +1115,28 @@ def main():
         # the camera allows but a JPEG write + JSON write every single frame
         # would be wasted disk I/O for something only polled a few times/sec.
         web_due = now - last_web_write >= LIVE_FRAME_INTERVAL
-        display = None
-        if web_due or gui_ok:
-            if match_card_id:
-                display = compose_display(frame, well, card_image(match_card_id), index["names"][match_i], index["sets"][match_i], (0, 255, 0))
-            else:
-                display = compose_display(frame, well, None)
         if web_due:
-            _write_jpg(LIVE_FRAME_PATH, display)
             _write_jpg(LIVE_CAM_PATH, camera_view(frame, well), 85)
             _atomic_write(LIVE_STATUS_PATH, json.dumps({
                 "seeing": {"name": status[0], "set": status[1], "card_id": match_card_id} if status else None,
+                # the current frame's closest card when nothing is being added, and why not (why_not)
+                "closest": None if status or frame_top[0] is None else {
+                    "name": index["names"][frame_top[0]], "set": index["sets"][frame_top[0]],
+                    "dist": frame_top[1], "margin": frame_top[2], "why": why_not(frame_top[1], frame_top[2])},
                 "framing": "ok" if well_missing_run <= WELL_MISS_LIMIT else "no_well",
                 "last_added": last_added,
                 "brightness": None if well_base is None else round(well_base),
                 "sharpness": None if sharpness is None else round(sharpness, 1),
                 "relock": monitor.relocking(now),
+                "checks": number_checks_done,
             }))
             last_web_write = now
 
-        if gui_ok:
+        if gui_ok:   # optional desktop preview (SCANNER_WINDOW=1): camera + matched card side by side
+            if match_card_id:
+                display = compose_display(frame, well, card_image(match_card_id), index["names"][match_i], index["sets"][match_i], (0, 255, 0))
+            else:
+                display = compose_display(frame, well, None)
             try:
                 cv2.imshow("live_scanner.py -- press q to quit", display)
                 if cv2.waitKey(1) & 0xFF == ord("q"):

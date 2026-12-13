@@ -43,3 +43,5 @@ scan_prefs.json
 .catalog_checked
 .catalog_updated
 phone_caps.json
+recordings/
+number_checks.json

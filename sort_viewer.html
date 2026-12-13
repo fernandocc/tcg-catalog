@@ -174,6 +174,7 @@ function render() {
   iw.innerHTML = c.image ? '<img src="' + esc(c.image) + '" alt="' + esc(c.name) + '">' : '<div class="noimg">No image available</div>';
   $("name").innerHTML = esc(c.name) + (c.number ? ' <span class="num">#' + esc(c.number) + "</span>" : "");
   $("meta").textContent = "Scan #" + (allCards.indexOf(c) + 1) + " · " + (c.qty > 1 ? "qty " + c.qty : "1 copy");
+  $("meta").insertAdjacentHTML("beforeend", numberNote(c));
   const sb = $("setbox");
   sb.textContent = c.needs_review ? "Needs review" + (c.reason ? " — " + c.reason : "") : c.set;
   sb.className = "setbadge" + (c.needs_review ? " review" : "");

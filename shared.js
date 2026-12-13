@@ -201,6 +201,32 @@ async function showFinishes(el, cardId, force) {
    The camera can't tell same-artwork printings apart (base / reprint / Jolly Roger foil), so the
    scanner commits the base printing and this picker moves the scan to the right one. */
 function usesFinishButtons(c) { return !c || !c.game_id || c.game_id === "pokemon"; }
+/* ---------- scanner status pill: the card being added, or why the card in view isn't (live_status.json "closest") ---------- */
+function seeingPill(el, st) {
+  const c = st.closest;
+  if (st.seeing) {
+    el.innerHTML = icon("check") + "<span>" + esc(st.seeing.name) + ' <span class="faint">' + esc(st.seeing.set) + "</span></span>";
+    el.className = "pill good"; el.title = ""; return;
+  }
+  if (!c) { el.textContent = "No card in view"; el.className = "pill"; el.title = ""; return; }
+  const why = c.why === "far" ? "doesn’t match any card well" : c.why === "ambiguous" ? "looks like several cards" : "checking…";
+  el.innerHTML = (c.why ? icon("alert") : "") + "<span>" + (c.why ? "Not sure — closest: " : "") + esc(c.name) + ' <span class="faint">' + why + "</span></span>";
+  el.className = "pill" + (c.why ? " warn" : "");
+  el.title = c.why ? "Not added. Distance " + c.dist + ", lead over the next card " + c.margin +
+    ". Often a card from a set newer than your card data (update it on Home), glare, or a blurry picture (Refocus)." : "";
+}
+
+/* ---------- number check (card_number.py): what the printed card number said ---------- */
+function numberNote(c) {
+  const n = c.number_check;
+  if (!n || !n.read) return "";
+  if (n.status === "mismatch")
+    return '<div class="numnote bad">' + icon("alert") + "Printed number reads <b>" + esc(n.read) + "</b> — that’s not this card’s. Check it.</div>";
+  if (n.status === "switch")
+    return '<div class="numnote good">' + icon("check") + "Printed number " + esc(n.read) + " — moved to this printing.</div>";
+  return '<div class="numnote">' + icon("check") + "Printed number " + esc(n.read) + "</div>";
+}
+
 /* ---------- copies: scan a card once, then set how many identical copies you're holding ---------- */
 function showCopies(wrap, c, onChanged, errEl) {
   if (!wrap) return;

@@ -57,7 +57,7 @@ button:active{transform:scale(.98)}button:disabled{opacity:.45}
 #go:disabled{opacity:1;background:rgba(61,220,151,.14);color:var(--good);border:1px solid rgba(61,220,151,.35);box-shadow:none}
 .row{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:10px}
 button.lit{background:rgba(255,213,74,.18);border-color:#ffd54a;color:#ffe48a}
-.row2{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
+.row2{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-top:10px}
 #focusinfo{margin-top:8px;color:var(--muted);font-size:12px;text-align:center}
 #bright{margin-top:10px;padding:12px 14px;border-radius:14px;background:var(--card);border:1px solid var(--line)}
 #brLabel{font-size:12.5px;color:var(--muted);margin-bottom:8px}
@@ -68,14 +68,20 @@ button.lit{background:rgba(255,213,74,.18);border-color:#ffd54a;color:#ffe48a}
 <div class="frame"><video id="v" playsinline muted></video><div id="st">Tap Start with the Slinger empty</div><div id="lum"></div></div>
 <button id="go">Start camera</button>
 <div class="row"><button id="dimbtn">Dim screen</button><button id="relock">Relock</button><button id="torch" disabled>Torch</button></div>
-<div class="row2"><button id="focusmode">Focus: locked</button><button id="refocus">Refocus now</button></div>
+<div class="row2"><button id="focusmode">Focus: locked</button><button id="refocus">Refocus now</button><button id="streammode">Stream: sharp</button></div>
 <div id="focusinfo"></div>
 <div id="bright" style="display:none"><div id="brLabel"></div><input id="br" type="range"></div>
 <p class="hint">Keep this page open and the phone awake. You'll hear a ping for every card added &mdash; two low beeps mean it's a duplicate.</p>
 <div id="dim">streaming &middot; tap to wake</div>
 <script>
 const v=document.getElementById('v'),st=document.getElementById('st'),dim=document.getElementById('dim');
-const FPS=6,WIDTH=1920,QUALITY=0.9;
+// Stream: 'sharp' = 1920-wide frames 6x a second; 'fast' = 1280-wide frames 10x a second (the scanner only
+// needs ~600 px of card) -- cards get added sooner if the Wi-Fi keeps up. Remembered on this phone.
+let fast=false;try{fast=localStorage.getItem('streamFast')==='1';}catch(e){}
+const streamCfg=()=>fast?{fps:10,width:1280,q:0.85}:{fps:6,width:1920,q:0.9};
+// Crop: once the scanner has locked onto the Slinger's well it sends that region ([x0,y0,x1,y1], 0-1, in
+// this video's own orientation) and everything outside it is painted flat grey -- nearly free to send.
+let crop=null;
 let busy=false,sent=0,pingSeq=-1,actx=null;
 // Success ping: rising two-tone = card added (feed the next card); two low beeps = duplicate (dupes pile).
 function tone(f,t0,d,vol){const o=actx.createOscillator(),g=actx.createGain();o.type='sine';o.frequency.value=f;
@@ -130,6 +136,9 @@ document.getElementById('focusmode').onclick=async()=>{
   }
 };
 document.getElementById('refocus').onclick=refocus;
+function paintStream(){document.getElementById('streammode').textContent='Stream: '+(fast?'fast':'sharp');}
+document.getElementById('streammode').onclick=()=>{fast=!fast;try{localStorage.setItem('streamFast',fast?'1':'0');}catch(e){}paintStream();};
+paintStream();
 paintFocus();
 async function lockCam(first){
   const tr=window.track,c=tr.getCapabilities?tr.getCapabilities():{},got=[];
@@ -200,6 +209,7 @@ function initTorch(){
 function startCmdPoll(){
   let seq=-1,rl=0,rf=0;
   setInterval(async()=>{try{const c=await (await fetch('/cmd',{cache:'no-store'})).json();
+    crop=c.crop||null;
     if(seq<0){seq=c.seq;pingSeq=c.ping;rl=c.relock;rf=c.refocus;return;}
     if(c.seq!==seq){seq=c.seq;if(setTorchFn&&c.torch!==torchOn)setTorchFn(c.torch);}
     if(c.ping!==pingSeq){pingSeq=c.ping;pingPhone(c.dup);}
@@ -225,19 +235,27 @@ document.getElementById('go').onclick=async()=>{
   setInterval(()=>{if(!v.videoWidth)return;const x=lc.getContext('2d');x.drawImage(v,0,0,32,18);
     const d=x.getImageData(0,0,32,18).data;let t=0;for(let i=0;i<d.length;i+=4)t+=d[i]*.3+d[i+1]*.59+d[i+2]*.11;
     document.getElementById('lum').textContent='light '+Math.round(t/(d.length/4));},500);
-  setInterval(()=>{
+  let times=[];
+  const tick=()=>{const cfg=streamCfg();setTimeout(tick,1000/cfg.fps);
     if(busy||!v.videoWidth)return;
-    const s=Math.min(1,WIDTH/Math.max(v.videoWidth,v.videoHeight));
-    cv.width=v.videoWidth*s;cv.height=v.videoHeight*s;
-    cv.getContext('2d').drawImage(v,0,0,cv.width,cv.height);
+    const s=Math.min(1,cfg.width/Math.max(v.videoWidth,v.videoHeight));
+    cv.width=Math.round(v.videoWidth*s);cv.height=Math.round(v.videoHeight*s);
+    const g=cv.getContext('2d'),W=cv.width,H=cv.height;g.drawImage(v,0,0,W,H);
+    if(crop){const[x0,y0,x1,y1]=crop;g.fillStyle='#808080';
+      g.fillRect(0,0,W,y0*H);g.fillRect(0,y1*H,W,H-y1*H);g.fillRect(0,y0*H,x0*W,(y1-y0)*H);g.fillRect(x1*W,y0*H,W-x1*W,(y1-y0)*H);}
     busy=true;
-    cv.toBlob(b=>fetch('/frame',{method:'POST',body:b}).then(()=>{sent++;st.textContent='\\u25CF Streaming \\u00B7 '+sent+' frames'}).catch(()=>{st.textContent='send failed'}).finally(()=>{busy=false}),'image/jpeg',QUALITY);
-  },1000/FPS);
+    cv.toBlob(b=>fetch('/frame',{method:'POST',body:b}).then(()=>{sent++;const now=performance.now();times.push(now);times=times.filter(t=>now-t<2000);
+      st.textContent='\\u25CF Streaming \\u00B7 '+(times.length/2).toFixed(1)+' fps'+(crop?' \\u00B7 cropped':'')})
+      .catch(()=>{st.textContent='send failed'}).finally(()=>{busy=false}),'image/jpeg',cfg.q);
+  };
+  tick();
 };
 </script></body></html>"""
 
 _latest = {"jpg": None, "n": 0, "t": 0.0}
-_cmd = {"torch": False, "seq": 0, "ping": 0, "dup": False, "relock": 0, "refocus": 0}  # torch command for the phone page (set by the scanner via POST :8081/torch)
+_cmd = {"torch": False, "seq": 0, "ping": 0, "dup": False, "relock": 0, "refocus": 0, "crop": None}
+_portrait = {"now": False}   # was the phone's last frame portrait (turned to landscape here)?
+_arrivals = []               # times of recent frames, for the received frame rate  # torch command for the phone page (set by the scanner via POST :8081/torch)
 _cond = threading.Condition()
 
 
@@ -289,15 +307,45 @@ def _cert_with_cryptography(ip):
     CERT.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
 
 
+def jpeg_size(data):
+    """(width, height) from a JPEG's frame header without decoding it, or None."""
+    if data[:2] != b"\xff\xd8":
+        return None
+    i = 2
+    while i + 9 < len(data):
+        if data[i] != 0xFF:
+            return None
+        marker = data[i + 1]
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            i += 2
+            continue
+        seg = int.from_bytes(data[i + 2:i + 4], "big")
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):   # SOFn
+            return int.from_bytes(data[i + 7:i + 9], "big"), int.from_bytes(data[i + 5:i + 7], "big")
+        i += 2 + seg
+    return None
+
+
 def normalize(jpg_bytes):
-    """Decode, rotate portrait -> landscape, re-encode. None if undecodable."""
+    """Landscape JPEGs pass through untouched (no decode / re-encode: saves CPU and a second round of
+    JPEG loss); portrait ones are turned to landscape. Returns (jpeg, was_portrait), or (None, False)."""
+    size = jpeg_size(jpg_bytes)
+    if size and size[0] >= size[1]:
+        return jpg_bytes, False
     img = cv2.imdecode(np.frombuffer(jpg_bytes, np.uint8), cv2.IMREAD_COLOR)
     if img is None:
-        return None
-    if img.shape[0] > img.shape[1]:
-        img = cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE)
-    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
-    return buf.tobytes() if ok else None
+        return None, False
+    if img.shape[0] <= img.shape[1]:
+        return jpg_bytes, False
+    img = cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    return (buf.tobytes(), True) if ok else (None, False)
+
+
+def phone_crop(u0, v0, u1, v1, portrait):
+    """A crop in the stream's (landscape) 0-1 coordinates -> the phone video's own coordinates: a portrait
+    frame was turned 90 degrees counter-clockwise here, so landscape (u, v) = portrait (1 - v, u)."""
+    return [round(1 - v1, 4), round(u0, 4), round(1 - v0, 4), round(u1, 4)] if portrait else [u0, v0, u1, v1]
 
 
 class PhoneHandler(BaseHTTPRequestHandler):
@@ -332,10 +380,13 @@ class PhoneHandler(BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
-        jpg = normalize(body)
+        jpg, portrait = normalize(body)
         if jpg:
             with _cond:
                 _latest["jpg"], _latest["n"], _latest["t"] = jpg, _latest["n"] + 1, time.time()
+                _portrait["now"] = portrait
+                _arrivals.append(_latest["t"])
+                del _arrivals[:-30]
                 _cond.notify_all()
         self.send_response(204)
         self.end_headers()
@@ -352,6 +403,16 @@ class VideoHandler(BaseHTTPRequestHandler):
             _cmd["ping"] += 1
             _cmd["dup"] = "dup=1" in self.path
             self.send_response(204)
+            self.end_headers()
+        elif self.path.startswith("/crop"):
+            # Scanner -> phone: grey out everything outside the well (stream coordinates, 0-1), or ?off=1
+            from urllib.parse import parse_qs, urlparse
+            q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+            try:
+                _cmd["crop"] = None if "off" in q else phone_crop(*(float(q[k]) for k in ("u0", "v0", "u1", "v1")), _portrait["now"])
+                self.send_response(204)
+            except (KeyError, ValueError):
+                self.send_response(400)
             self.end_headers()
         elif self.path.startswith("/refocus"):
             # Scanner / PC page -> phone: run one fresh autofocus (same as tapping "Refocus now").
@@ -375,7 +436,11 @@ class VideoHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/health"):
             # seconds since the phone last sent a frame (None = never) -- lets the control panel show "phone streaming"
-            body = json.dumps({"frames": _latest["n"], "age": (time.time() - _latest["t"]) if _latest["t"] else None}).encode()
+            now = time.time()
+            recent = [t for t in _arrivals if now - t < 3]
+            fps = round((len(recent) - 1) / (recent[-1] - recent[0]), 1) if len(recent) > 2 and recent[-1] > recent[0] else None
+            body = json.dumps({"frames": _latest["n"], "age": (now - _latest["t"]) if _latest["t"] else None,
+                               "fps": fps, "cropped": _cmd["crop"] is not None}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))

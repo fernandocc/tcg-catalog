@@ -271,19 +271,21 @@ def lan_ip():
 
 def control_status():
     cam = bool(pids_of("camera"))
-    age = None
+    health = {}
     if cam:
         try:
             # read a bounded amount: an older camera server answers unknown paths with an endless MJPEG stream
-            age = json.loads(urllib.request.urlopen(f"{CAM_URL}/health", timeout=0.6).read(512)).get("age")
+            health = json.loads(urllib.request.urlopen(f"{CAM_URL}/health", timeout=0.6).read(512))
         except Exception:
             pass
+    age = health.get("age")
     db = _owned_db()
     live = db.execute("SELECT COUNT(*) FROM scan_log").fetchone()[0]
     merged = db.execute("SELECT COUNT(DISTINCT batch), COALESCE(SUM(qty), 0) FROM prior_collection").fetchone()
     db.close()
     return {"camera": cam, "scanner": bool(pids_of("scanner")),
             "phone_streaming": age is not None and age < 4, "phone_age": age,
+            "phone_fps": health.get("fps"), "phone_cropped": bool(health.get("cropped")),
             "phone_url": f"https://{lan_ip()}:8443", "live_scans": live,
             "batches": merged[0], "copies": merged[1], "setup": setup_counts(), "prices": dict(PRICES), "catalog": catalog_status(), "data_dir": str(PROJECT)}
 
@@ -674,6 +676,10 @@ def build_data(db):
         LEFT JOIN sets s ON s.id = c.set_id
         LEFT JOIN games g ON g.id = sl.game_id
         ORDER BY sl.id""").fetchall()
+    try:   # number check results (card_number.py), keyed by scan id
+        checks = {int(k): v for k, v in json.loads(Path("number_checks.json").read_text()).items()}
+    except (OSError, ValueError):
+        checks = {}
     cards = []
     seen = set()  # (card_id, variant, condition, language) already placed once -> any further one is a duplicate
     for (scan_id, card_id, raw_name, number, raw_variant, variant, qty, reason,
@@ -710,6 +716,7 @@ def build_data(db):
             "reason": reason,
             "duplicate": is_duplicate,
             "extra": extra,
+            "number_check": checks.get(scan_id),
             "in_prior_batch": in_prior,
         })
     return cards
@@ -867,7 +874,7 @@ def scan_prefs():
           AND c.set_id NOT IN ('onepiece:P', 'onepiece:DON')
         GROUP BY s.id ORDER BY s.series DESC""").fetchall()
     db.close()
-    return {"prefer_set": prefs.get("prefer_set"),
+    return {"prefer_set": prefs.get("prefer_set"), "record": bool(prefs.get("record")), "recordings": _recordings(),
             "sets": [{"id": i, "name": n, "reprints": k} for i, n, _, k in rows]}
 
 
@@ -879,9 +886,26 @@ def _preferred_switches(db, set_id):
         WHERE c.set_id != ? GROUP BY sl.id""", (set_id, set_id)).fetchall()
 
 
+def _recordings():
+    """How many test frames "Save test frames" has gathered (see scan_recorder.py)."""
+    root = PROJECT / "recordings"
+    return {k: len(list((root / k).glob("*.jpg"))) for k in ("pending", "labeled", "review")}
+
+
 def set_scan_prefs(req):
+    """Updates only the settings given: prefer_set (starter deck mode, optional apply) and/or record."""
+    try:
+        prefs = json.loads((PROJECT / SCAN_PREFS).read_text())
+    except (OSError, ValueError):
+        prefs = {}
+    if "record" in req:
+        prefs["record"] = bool(req["record"])
+        (PROJECT / SCAN_PREFS).write_text(json.dumps(prefs))
+        if "prefer_set" not in req:
+            return {"ok": True, "record": prefs["record"], "recordings": _recordings()}
     prefer = req.get("prefer_set") or None
-    (PROJECT / SCAN_PREFS).write_text(json.dumps({"prefer_set": prefer}))
+    prefs["prefer_set"] = prefer
+    (PROJECT / SCAN_PREFS).write_text(json.dumps(prefs))
     db = sqlite3.connect(DB)
     try:
         switches = _preferred_switches(db, prefer) if prefer else []
@@ -933,7 +957,7 @@ class Handler(SimpleHTTPRequestHandler):
     # Files the pages poll, written into the data folder by the scanner/server; everything else
     # is a page, script or image from the app folder. Nothing else (the database, certificates,
     # logs) is ever served -- this server is reachable from the LAN.
-    RUNTIME_FILES = {"live_cam.jpg", "live_frame.jpg", "live_status.json", "viewer_data.json", "background.jpg"}
+    RUNTIME_FILES = {"live_cam.jpg", "live_status.json", "viewer_data.json", "background.jpg"}
     STATIC_TYPES = {".html", ".css", ".js", ".svg", ".png", ".jpg", ".ico", ".webp", ".woff2"}
 
     def translate_path(self, path):

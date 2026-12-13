@@ -164,7 +164,7 @@ def run_pipeline(index, frame, keep_state=False):
     t = time.perf_counter()
     pil = Image.fromarray(cv2.cvtColor(warped, cv2.COLOR_BGR2RGB))
     for rot in ROTATIONS:
-        i2, d2 = ls.best_match(index, pil if rot is None else pil.transpose(rot))
+        i2, d2, _ = ls.best_match(index, pil if rot is None else pil.transpose(rot))
         if out["dist"] is None or d2 < out["dist"]:
             out["i"], out["dist"] = i2, d2
     out["t"]["hash"] = time.perf_counter() - t
@@ -269,20 +269,10 @@ def unit_tests(index, cards):
         ok &= check("packed Hamming distances identical to unpacked", same)
     else:
         print("  [skip] packed-distance equality (index is not packed)")
-    # vote / fast-commit logic
-    if hasattr(ls, "decide_match"):
-        T, F = ls.MATCH_DISTANCE_THRESHOLD, ls.FAST_COMMIT_DISTANCE
-        ok &= check("fast commit: 2 consecutive top-1 <=115", ls.decide_match([(7, 100), (7, 110)]) == 7)
-        ok &= check("no fast commit at 116", ls.decide_match([(7, 100), (7, 116)]) is None)
-        ok &= check("no fast commit when frames differ", ls.decide_match([(7, 100), (8, 100)]) is None)
-        ok &= check("no fast commit across a gap", ls.decide_match([(7, 100), (None, None), (7, 100)]) is None)
-        ok &= check("single frame never commits", ls.decide_match([(7, 50)]) is None)
-        v = [(7, 150), (None, None), (7, 155), (8, 170), (7, T), (7, 158), (7, 140)]
-        ok &= check(f"5 votes within window + best<={T} commits", ls.decide_match(v) == 7)
-        ok &= check("5 votes but best distance > threshold", ls.decide_match([(7, T + 1)] * 5) is None)
-        ok &= check("4 votes not enough", ls.decide_match([(7, 150)] * 4 + [(None, None)]) is None)
-    else:
-        print("  [skip] decide_match (not in code)")
+    # vote / commit logic: tests/test_decide.py (run here too)
+    import unittest
+    suite = unittest.defaultTestLoader.discover(str(ROOT / "tests"), pattern="test_decide.py", top_level_dir=str(ROOT))
+    ok &= check("vote / commit logic (tests/test_decide.py)", unittest.TextTestRunner(verbosity=0, stream=sys.stdout).run(suite).wasSuccessful())
     # auto-relock trigger
     if hasattr(ls, "RelockMonitor"):
         ok &= relock_tests()

@@ -145,6 +145,8 @@ select.field option { background: var(--surface-solid); color: var(--text); }
 /* ---------- badges, pills, dots ---------- */
 .pill { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: 999px; font-size: 0.8rem; font-weight: 550;
   background: var(--surface-2); border: 1px solid var(--line); color: var(--text-2); }
+.pill svg { width: 14px; height: 14px; flex: none; }
+#seeing.pill { height: auto; min-height: 26px; padding-top: 3px; padding-bottom: 3px; max-width: 100%; }
 .pill.good { color: var(--good); background: var(--good-bg); border-color: var(--good-line); }
 .pill.warn { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-line); }
 .pill.bad  { color: var(--bad);  background: var(--bad-bg);  border-color: var(--bad-line); }
@@ -300,3 +302,9 @@ body.has-appbar { padding-top: var(--bar-h); }
 #abNotice .ab-nx { font: inherit; font-size: 1.1rem; line-height: 1; width: 26px; height: 26px; border-radius: 50%; cursor: pointer; flex: none; color: #ffe3b0; background: transparent; border: 1px solid var(--warn-line); }
 body.has-notice { padding-top: calc(var(--bar-h) + 44px); }
 @media (max-width: 640px) { #abNotice { flex-wrap: wrap; } body.has-notice { padding-top: calc(var(--bar-h) + 84px); } }
+
+/* number check line under the card name (shared.js numberNote) */
+.numnote { display: flex; align-items: center; gap: 6px; font-size: 0.82rem; color: var(--text-3); }
+.numnote svg { width: 14px; height: 14px; flex: none; }
+.numnote.bad { color: var(--warn); }
+.numnote.good { color: var(--good); }
