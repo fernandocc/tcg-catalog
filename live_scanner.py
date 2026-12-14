@@ -18,7 +18,7 @@ match against every reference hash loaded at startup, and only commit once the
 same card is the best match for several consecutive frames (debounced so
 holding one card steady doesn't add it repeatedly).
 
-Variant is always committed as "normal" -- hashing the card front can't
+Variant is committed as "normal" (holo for all-holo sets, core.ALL_HOLO_SETS) -- hashing the card front can't
 reliably tell foil/holo apart. Hand-flag it afterward in sort_viewer.html,
 exactly like Delver-sourced scans already require.
 """
@@ -604,7 +604,7 @@ def commit_card(card_id, name, set_name):
     """Add one copy to the batch. Returns (is_duplicate, scan_log id of the new scan)."""
     db = sqlite3.connect(DB)
     try:
-        action = core.ingest_live_scan(db, card_id, variant="normal")
+        action = core.ingest_live_scan(db, card_id, variant=core.default_variant(db, card_id))
         scan_id = db.execute("SELECT MAX(id) FROM scan_log").fetchone()[0]
         core.report(db)
         from sort_viewer import build_data

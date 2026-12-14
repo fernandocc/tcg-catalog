@@ -182,6 +182,18 @@ def set_qty(db, scan_id, new_qty):
     db.commit()
     return True
 
+# Sets whose every card is printed holofoil only (TCGplayer lists them only as Holofoil; its
+# "Normal" rows for these groups are sealed products). The scanner files these as holo, and the
+# collection's finish boxes show a single foil box for them.
+ALL_HOLO_SETS = {"pokemon:cel25", "pokemon:cel25c", "pokemon:me55", "pokemon:me55c"}
+
+
+def default_variant(db, card_id):
+    """Finish a freshly scanned copy is filed under: holo for all-holo sets, normal otherwise."""
+    row = db.execute("SELECT set_id FROM cards WHERE id=?", (card_id,)).fetchone()
+    return "holo" if row and row[0] in ALL_HOLO_SETS else "normal"
+
+
 def ingest_live_scan(db, card_id, variant="normal", condition="NM", language="English"):
     """Commit one card identified by the live camera scanner. The card is
     already fully known (card_id came straight from the hash match against

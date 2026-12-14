@@ -34,6 +34,9 @@ PREFERRED_PORT = 8765
 def free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         try:
+            # SO_REUSEADDR like the server itself: right after a restart the old connections sit in
+            # TIME_WAIT for a minute, and a plain bind would wrongly call the port taken
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind(("0.0.0.0", PREFERRED_PORT))
             return PREFERRED_PORT
         except OSError:
@@ -105,13 +108,15 @@ FOIL_ONLY = ("double rare", "ultra rare", "rare ultra", "illustration rare", "sp
              "mega hyper rare", "rare secret", "rare rainbow", "shiny rare", "rare shiny", "ace spec")
 
 
-def possible_finishes(rarity, release, game="pokemon"):
+def possible_finishes(rarity, release, game="pokemon", set_id=None):
     """Which of the player's-guide boxes (standard / foil / parallel) a card can have,
     inferred from catalog rarity -- the catalog stores no per-finish data. Returns
     (finishes, known); known=False means rarity was blank/unrecognised so all three are shown."""
     r = (rarity or "").strip().lower()
     if game == "onepiece":   # one catalog card per printing, each with its own fixed finish
         return ["standard"], True
+    if set_id in core.ALL_HOLO_SETS:   # Celebrations / 30th Celebration: every card is holofoil
+        return ["foil"], True
     if r in ("c", "common", "u", "uncommon"):
         return ["standard", "parallel"], True
     if any(r == x or r.startswith(x) for x in FOIL_ONLY):
@@ -166,8 +171,8 @@ def _game(card_id):
 
 
 def _card_dict(row, fin):
-    i, n, num, r, img, cur, prev, sn, rel, *p = row
-    possible, known = possible_finishes(r, rel, _game(i))
+    i, n, num, r, img, cur, prev, sn, rel, set_id, *p = row
+    possible, known = possible_finishes(r, rel, _game(i), set_id)
     owned = fin.get(i, {})
     # a finish we own but that rarity says is impossible (rarity data is imperfect): still show it
     for f in owned:
@@ -183,12 +188,12 @@ def _card_dict(row, fin):
 
 def card_finishes(card_id):
     db = _owned_db()
-    row = db.execute("SELECT c.rarity, s.release_date FROM cards c LEFT JOIN sets s ON s.id = c.set_id WHERE c.id = ?", (card_id,)).fetchone()
+    row = db.execute("SELECT c.rarity, s.release_date, c.set_id FROM cards c LEFT JOIN sets s ON s.id = c.set_id WHERE c.id = ?", (card_id,)).fetchone()
     fin = owned_finishes(db)
     db.close()
     if not row:
         return {"possible": [], "finishes": {}, "finish_known": False}
-    possible, known = possible_finishes(row[0], row[1], _game(card_id))
+    possible, known = possible_finishes(row[0], row[1], _game(card_id), row[2])
     owned = fin.get(card_id, {})
     return {"possible": possible + [f for f in owned if f not in possible], "finishes": owned, "finish_known": known, "rarity": row[0]}
 
@@ -207,7 +212,7 @@ def search_cards(q, include_missing=False, limit=400, game=None):
     join = "LEFT JOIN" if include_missing else "JOIN"
     like = f"%{fold(q)}%"
     rows = db.execute(f"""
-        SELECT c.id, c.name, c.number, c.rarity, c.image_url, COALESCE(o.cur, 0), COALESCE(o.prev, 0), s.name, s.release_date, {PRICE_COLS}
+        SELECT c.id, c.name, c.number, c.rarity, c.image_url, COALESCE(o.cur, 0), COALESCE(o.prev, 0), s.name, s.release_date, c.set_id, {PRICE_COLS}
         FROM cards c {join} ({OWNED_SQL}) o ON o.card_id = c.id LEFT JOIN sets s ON s.id = c.set_id
         WHERE (fold(c.name) LIKE ? OR fold(s.name) LIKE ? OR LTRIM(c.number, '0') = LTRIM(?, '0'))
           AND (? IS NULL OR c.game_id = ?)
@@ -224,7 +229,7 @@ def set_cards(set_id, include_missing=False):
     db = _owned_db()
     join = "LEFT JOIN" if include_missing else "JOIN"
     rows = db.execute(f"""
-        SELECT c.id, c.name, c.number, c.rarity, c.image_url, COALESCE(o.cur, 0), COALESCE(o.prev, 0), s.name, s.release_date, {PRICE_COLS}
+        SELECT c.id, c.name, c.number, c.rarity, c.image_url, COALESCE(o.cur, 0), COALESCE(o.prev, 0), s.name, s.release_date, c.set_id, {PRICE_COLS}
         FROM cards c {join} ({OWNED_SQL}) o ON o.card_id = c.id LEFT JOIN sets s ON s.id = c.set_id WHERE c.set_id = ?""", (set_id,)).fetchall()
     total = db.execute("SELECT printed_total, total FROM sets WHERE id = ?", (set_id,)).fetchone()
     fin = owned_finishes(db)

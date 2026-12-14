@@ -61,7 +61,37 @@
   .tile.missing img { opacity: 0.22; filter: grayscale(1); }
   .tile.missing .nm { color: var(--text-3); }
   .tile.missing .qty { color: var(--text-3); }
+  .tile { cursor: zoom-in; }
+  .tile .pv { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; margin-top: 4px; font-size: 0.8rem; font-variant-numeric: tabular-nums; }
+  .tile .pv b { color: var(--good); font-weight: 700; }
+  .tile .pv span { color: var(--text-3); font-size: 0.72rem; }
+  .tile.missing .pv b { color: var(--text-3); }
   .tile .rm { display: none; margin-top: 8px; width: 100%; }
+  /* close-up */
+  #zoom { position: fixed; inset: 0; z-index: 200; display: none; align-items: center; justify-content: center; padding: 24px;
+          background: rgba(4,6,10,0.82); backdrop-filter: blur(6px); }
+  #zoom.open { display: flex; }
+  #zoom .zbox { position: relative; display: grid; grid-template-columns: auto minmax(260px, 360px); gap: 26px; align-items: start;
+                max-width: min(1000px, 100%); max-height: 100%; overflow: auto; padding: 22px; border-radius: var(--r-xl);
+                background: var(--surface-solid); border: 1px solid var(--line-2); box-shadow: var(--shadow); }
+  @media (max-width: 760px) { #zoom .zbox { grid-template-columns: 1fr; justify-items: center; } }
+  #zoom .zimg { width: min(440px, 80vw); max-height: calc(100vh - 100px); aspect-ratio: 63 / 88; object-fit: contain; border-radius: 16px; background: #0d1018; }
+  #zoom .zimg.missing { opacity: 0.35; filter: grayscale(1); }
+  #zoom h2 { margin: 0 0 4px; font-size: 1.35rem; letter-spacing: -0.02em; padding-right: 34px; }
+  #zoom .zsub { color: var(--text-2); font-size: 0.9rem; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  #zoom .zval { margin: 18px 0 6px; }
+  #zoom .zval b { display: block; font-size: 1.9rem; letter-spacing: -0.02em; color: var(--good); font-variant-numeric: tabular-nums; }
+  #zoom .zval span { font-size: 0.72rem; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.08em; }
+  #zoom table { width: 100%; border-collapse: collapse; font-size: 0.88rem; margin-top: 10px; font-variant-numeric: tabular-nums; }
+  #zoom th { text-align: left; font-size: 0.7rem; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.07em; font-weight: 600; padding: 6px 4px; border-bottom: 1px solid var(--line-2); }
+  #zoom td { padding: 8px 4px; border-bottom: 1px solid var(--line); }
+  #zoom td.n, #zoom th.n { text-align: right; }
+  #zoom tr.none td { color: var(--text-3); }
+  #zoom .zsrc { color: var(--text-3); font-size: 0.8rem; margin-top: 12px; }
+  #zoom .zfin { margin-top: 12px; }
+  #zoom .zclose { position: absolute; top: 14px; right: 14px; }
+  #zoom .znav { display: flex; gap: 8px; margin-top: 16px; }
+  #zoom .znav .btn { flex: 1; }
   .tile:hover .rm, .tile .rm.armed { display: flex; }
 </style>
 </head>
@@ -123,6 +153,19 @@
     <div id="completion"></div>
   </div>
   <div id="grid"></div>
+  <div id="zoom" role="dialog" aria-modal="true" aria-label="Card close-up"><div class="zbox">
+    <img class="zimg" id="zImg" alt="">
+    <div>
+      <button class="btn btn-sm zclose" id="zClose" title="Close (Esc)">&#10005;</button>
+      <h2 id="zName"></h2>
+      <div class="zsub" id="zSub"></div>
+      <div class="zfin fin" id="zFin"></div>
+      <div class="zval" id="zVal"></div>
+      <table><thead><tr><th>Finish</th><th class="n">Owned</th><th class="n">Market</th><th class="n">Value</th></tr></thead><tbody id="zRows"></tbody></table>
+      <div class="zsrc" id="zSrc"></div>
+      <div class="znav"><button class="btn btn-sm" id="zPrev" title="Previous card (&larr;)">&larr; Previous</button><button class="btn btn-sm" id="zNext" title="Next card (&rarr;)">Next &rarr;</button></div>
+    </div>
+  </div></div>
   <div id="empty" class="empty-state" style="display:none"><i data-icon="grid"></i><b>No cards yet</b>Scan and sort a batch — your cards show up here.</div>
 </main>
 <script src="shared.js"></script>
@@ -203,13 +246,19 @@ function renderChips() {
   $("chips").querySelectorAll(".chip").forEach(b => b.onclick = () => { $("search").value = ""; searching = ""; show(b.dataset.id); });
 }
 
-function tileHtml(c) {
+let shown = [];   // cards currently in the grid, in order (close-up steps through these)
+function priceLine(c, q) {
+  if (q) return c.value ? "<b>" + usd(c.value) + "</b>" + (q > 1 && c.price ? "<span>" + usd(c.price) + " ea</span>" : "<span>market</span>") : "<span>no price yet</span>";
+  return c.price ? "<b>" + usd(c.price) + "</b><span>market</span>" : "";
+}
+function tileHtml(c, k) {
   const q = c.current + c.earlier;
   const src = q ? [c.current ? c.current + " this scan" : "", c.earlier ? c.earlier + " earlier" : ""].filter(Boolean).join(" · ") : "not owned";
-  return '<div class="tile' + (q ? "" : " missing") + '"><img src="' + esc(c.image || "") + '" loading="lazy" alt="">' +
+  return '<div class="tile' + (q ? "" : " missing") + '" data-k="' + k + '" title="Click for a close-up"><img src="' + esc(c.image || "") + '" loading="lazy" alt="">' +
     '<span class="qty' + (q > 1 ? " dup" : "") + '">' + (q ? "×" + q : "—") + "</span>" +
     '<div class="nm"><span class="t">#' + esc(c.number) + " " + esc(c.name) + "</span>" + rarityIcon(c.rarity) + "</div>" +
-    '<div class="src">' + (c.set ? esc(c.set) + " · " : "") + src + (c.price ? " · " + usd(c.price) + (q > 1 ? " ea" : "") : "") + "</div>" +
+    '<div class="src">' + (c.set ? esc(c.set) + " · " : "") + src + "</div>" +
+    '<div class="pv">' + priceLine(c, q) + "</div>" +
     '<div class="fin">' + finishBoxes(c.possible, c.finishes, { short: true, guessed: !c.finish_known }) + "</div>" +
     (q ? '<button class="btn btn-sm btn-danger rm" data-id="' + esc(c.id) + '" data-name="' + esc(c.name) + '">Remove 1</button>' : "") + "</div>";
 }
@@ -229,7 +278,7 @@ async function runSearch() {
   $("title").textContent = "Search: “" + q + "”";
   $("sub").textContent = list.length + " result" + (list.length === 1 ? "" : "s") + (res.truncated ? " (first 400)" : "") + (showMissing ? " · including cards you don't own" : "");
   $("completion").innerHTML = "";
-  $("grid").innerHTML = list.map(tileHtml).join("") || '<div class="empty-state" style="grid-column:1/-1"><b>No matches</b>Try fewer letters, or turn on “Show missing”.</div>';
+  $("grid").innerHTML = (shown = list).map(tileHtml).join("") || '<div class="empty-state" style="grid-column:1/-1"><b>No matches</b>Try fewer letters, or turn on “Show missing”.</div>';
 }
 $("search").addEventListener("input", (e) => {
   searching = e.target.value.trim();
@@ -260,13 +309,13 @@ async function show(id) {
   $("completion").innerHTML = '<small>' + pct + "% complete</small>" + '<div class="progress"><i style="width:' + pct + '%"></i></div>';
   if (hideDupes) list = list.filter(c => c.current + c.earlier <= 1);
   if (finIncomplete) list = list.filter(incomplete);
-  $("grid").innerHTML = list.map(tileHtml).join("") || '<div class="empty-state" style="grid-column:1/-1"><b>Nothing to show</b>No cards match these filters.</div>';
+  $("grid").innerHTML = (shown = list).map(tileHtml).join("") || '<div class="empty-state" style="grid-column:1/-1"><b>Nothing to show</b>No cards match these filters.</div>';
 }
 
 // Two-click remove: first click arms the button for 3s, second click removes ONE copy.
 $("grid").addEventListener("click", async (e) => {
   const b = e.target.closest(".rm");
-  if (!b) return;
+  if (!b) { const t = e.target.closest(".tile"); if (t) openZoom(+t.dataset.k); return; }
   if (!b.classList.contains("armed")) {
     b.classList.add("armed"); b.textContent = "Remove 1 " + b.dataset.name + "?";
     setTimeout(() => { if (b.isConnected) { b.classList.remove("armed"); b.textContent = "Remove 1"; } }, 3000);
@@ -276,6 +325,63 @@ $("grid").addEventListener("click", async (e) => {
   if (!res.ok) { b.textContent = res.error; return; }
   if (window.AppCtl) AppCtl.say("Removed one " + b.dataset.name + " (from " + res.from + ").");
   await load();
+});
+
+// ---------- close-up ----------
+// Bigger picture than the grid's thumbnail: pokemontcg.io has _hires.png, scrydex has /large.
+function bigImage(u) {
+  if (/images\.pokemontcg\.io\/.+\.png$/.test(u || "") && !/_hires\.png$/.test(u)) return u.replace(/\.png$/, "_hires.png");
+  if (/images\.scrydex\.com\/.+\/small$/.test(u || "")) return u.replace(/\/small$/, "/large");
+  return u || "";
+}
+let zk = -1;
+function finName(f, gameId) {
+  if (gameId === "onepiece") return "Standard";
+  return { standard: "Regular", foil: "Holofoil", parallel: "Reverse holo / parallel" }[f] || f;
+}
+function openZoom(k) {
+  const c = shown[k];
+  if (!c) return;
+  zk = k;
+  const q = c.current + c.earlier, gameId = (c.id || "").split(":")[0];
+  const img = $("zImg");
+  img.className = "zimg" + (q ? "" : " missing");
+  img.onerror = null;
+  img.src = c.image || "";            // thumbnail at once (cached), then the big one when it arrives
+  const big = bigImage(c.image);
+  if (big && big !== c.image) {
+    const pre = new Image();
+    pre.onload = () => { if (zk === k) img.src = big; };
+    pre.src = big;
+  }
+  $("zName").textContent = c.name;
+  $("zSub").innerHTML = "#" + esc(c.number) + (c.set ? " · " + esc(c.set) : "") + " " + rarityIcon(c.rarity) + (c.rarity ? '<span>' + esc(c.rarity) + "</span>" : "");
+  $("zFin").innerHTML = finishBoxes(c.possible, c.finishes, { guessed: !c.finish_known });
+  $("zVal").innerHTML = q ? "<b>" + usd(c.value) + "</b><span>value of your " + q + (q === 1 ? " copy" : " copies") + "</span>"
+                          : "<b>" + (c.price ? usd(c.price) : "—") + "</b><span>" + (c.price ? "market price · not owned" : "not owned") + "</span>";
+  const fins = [...new Set([...(c.possible || []), ...Object.keys(c.prices || {})])];
+  $("zRows").innerHTML = fins.map(f => {
+    const n = (c.finishes || {})[f] || 0, p = (c.prices || {})[f];
+    const unit = n ? (p || Object.values(c.prices || {})[0]) : p;   // same fallback the server uses for value
+    return '<tr' + (n ? "" : ' class="none"') + "><td>" + esc(finName(f, gameId)) + '</td><td class="n">' + (n || "—") +
+      '</td><td class="n">' + (p ? usd(p) : (n && unit ? "≈ " + usd(unit) : "—")) + '</td><td class="n">' + (n && unit ? usd(n * unit) : "—") + "</td></tr>";
+  }).join("") || '<tr class="none"><td colspan="4">No price data for this card</td></tr>';
+  $("zSrc").textContent = (q ? [c.current ? c.current + " in this scan" : "", c.earlier ? c.earlier + " from earlier batches" : ""].filter(Boolean).join(" · ") + " · " : "") +
+    "TCGplayer market prices" + (Object.keys(c.prices || {}).length ? "" : " (none yet — prices refresh daily for cards you own)");
+  $("zPrev").disabled = k <= 0;
+  $("zNext").disabled = k >= shown.length - 1;
+  $("zoom").classList.add("open");
+}
+function closeZoom() { $("zoom").classList.remove("open"); zk = -1; }
+$("zClose").onclick = closeZoom;
+$("zPrev").onclick = () => openZoom(zk - 1);
+$("zNext").onclick = () => openZoom(zk + 1);
+$("zoom").addEventListener("click", e => { if (e.target.id === "zoom") closeZoom(); });
+document.addEventListener("keydown", e => {
+  if (zk < 0) return;
+  if (e.key === "Escape") closeZoom();
+  else if (e.key === "ArrowLeft" && zk > 0) openZoom(zk - 1);
+  else if (e.key === "ArrowRight" && zk < shown.length - 1) openZoom(zk + 1);
 });
 
 load();
